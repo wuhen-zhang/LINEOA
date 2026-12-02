@@ -690,7 +690,7 @@ function admin_(db, actor, input) {
 
 // Requests.gs
 const TYPE_LABEL = {equipment_repair:'設備報修',supplies:'備品領用',asset_change:'固定資產異動',telecom:'電信線路'};
-const FIELD_LABEL = {device_type:'設備類型',device_id:'設備編號',location:'位置',issue:'故障描述',work_impact:'工作影響',
+const FIELD_LABEL = {problem_type:'問題類型',device_type:'設備類型',device_id:'設備編號',location:'位置',issue:'故障描述',work_impact:'工作影響',
   item:'品項',quantity:'數量',purpose:'用途',asset_id:'資產編號',action:'異動類型',recipient:'移轉對象員工編號',
   project:'專案',line_type:'線路類型',date:'預定日期',contract_end:'合約到期日',urgent:'主管確認加急'};
 function history_(db,actor,ticket,operation,action,prior,detail) {
@@ -757,10 +757,11 @@ function saveTicket_(db,e,input) {
   const fields={};
   const field=key=> { fields[key]=text_(input.fields?.[key],key==='issue'?1500:300); need_(fields[key],'請填寫'+FIELD_LABEL[key]+'。'); return fields[key]; };
   const type=input.type;
+  if (['asset_change','telecom'].includes(type)) need_(supervisor_(db,e),'資產異動與電信申請僅限管理部專員以上。');
   let status='待處理', dedup='', note='';
   if (type==='equipment_repair') {
     if (input.fields?.support==='it') return {message:'軟體、帳密與網路設定請洽 IT 分機 233。',status:'已轉 IT'};
-    ['device_type','device_id','location','issue','work_impact'].forEach(field);
+    ['problem_type','device_type','device_id','location','issue','work_impact'].forEach(field);
     dedup=[e.employee_id,today,fields.device_id.toUpperCase()].join(':');
     const duplicate=tickets.find(row=>row.requester_employee_id===e.employee_id && row.request_type===type &&
       (row.repair_dedup_key===dedup || (row.created_at && !isNaN(Date.parse(row.created_at)) && day_(new Date(row.created_at))===today &&
@@ -1318,7 +1319,10 @@ function seedHandbook_() {
 }
 
 // Web.gs
+// 「管理部專員以上」：管理部專員、系統管理員、部門主管、高階主管（executive_summary）
+const supervisor_=(db,e)=>active_(e)&&(role_(e)==='manager'||office_(e)||executive_(db,e));
 function visible_(db,e,view) {
+  if (view==='assets') return supervisor_(db,e);
   if (['department','approvals'].includes(view)) return role_(e)==='manager'&&!!e.department_id;
   if (view==='contracts') return office_(e)||role_(e)==='manager'&&!!e.department_id;
   if (['overview','stats','overdue','progress','monthly'].includes(view)) return executive_(db,e);
@@ -1409,7 +1413,7 @@ function adminView_(db) {
 function viewData_(db,e,input) {
   const view=getView_(input.view);
   need_(visible_(db,e,view));
-  const response={view,title:VIEWS[view],name:e.name,nav:NAV,links:chooseCard_(db,e).map(key=>[key,VIEWS[key]])};
+  const response={view,title:VIEWS[view],name:e.name,nav:NAV.filter(([key])=>visible_(db,e,key)),links:chooseCard_(db,e).map(key=>[key,VIEWS[key]])};
   if (['tickets','department','approvals','office'].includes(view)) return Object.assign(response,ticketsView_(db,e,view));
   if (['overview','stats','overdue','progress','monthly'].includes(view)) {
     return Object.assign(response,{summary:summary_(db,view,monthOf_(input.month))});
@@ -1559,7 +1563,10 @@ const DEPLOYMENT_HTML = [
   "        page.replaceChildren();nav.replaceChildren();report('');",
   "        document.querySelector('#identity').textContent=data.name;",
   "        nav.hidden=data.view==='home';",
-  "        if (!nav.hidden) for (const [key,label] of data.nav) button(nav,label,()=>load(key),true);",
+  "        if (!nav.hidden) {",
+  "          for (const [key,label] of data.nav) if (key!=='home') button(nav,label,()=>load(key),true);",
+  "          button(nav,'返回首頁',()=>load('home'),true);",
+  "        }",
   "        node('h1',data.title,page);",
   "        render(data);",
   "      } catch(error) {if (renderId===current) report(error.message||String(error),true);}",
@@ -1700,13 +1707,9 @@ const DEPLOYMENT_HTML = [
   "        const key=view==='repair'?'equipment_repair':view==='supplies'?'supplies':type.value;",
   "        const required=(label,name,opts={})=>field(form,label,name,{...opts,required:true});",
   "        if (key==='equipment_repair') {",
-  "          field(form,'問題類型','support',{options:[['hardware','硬體故障'],['it','軟體、帳密、網路設定']]});",
+  "          required('問題類型','problem_type');",
   "          required('設備類型','device_type');required('設備編號','device_id');required('位置','location');",
   "          field(form,'故障說明','issue',{type:'textarea'});required('工作影響','work_impact');",
-  "          const support=form.elements.support;",
-  "          support.addEventListener('change',()=>{",
-  "            for (const name of ['device_type','device_id','location','work_impact']) form.elements[name].required=support.value==='hardware';",
-  "          });",
   "        } else if (key==='supplies') {",
   "          required('品項','item');required('數量','quantity',{type:'number'});required('用途','purpose');",
   "        } else if (key==='asset_change') {",
@@ -1728,7 +1731,7 @@ const DEPLOYMENT_HTML = [
   "        },true);",
   "        const operation=uuid();",
   "        submit(form,'送出申請',async values=>{",
-  "          const ids=values.support==='it'?[]:await attachments.all();",
+  "          const ids=await attachments.all();",
   "          const result=await rpc('submit',{operation,type:key,fields:{...values,urgent:values.urgent==='on'},attachments:ids});",
   "          if (result.number||result.status==='已轉 IT') await load('tickets');",
   "          report(result.message);",
