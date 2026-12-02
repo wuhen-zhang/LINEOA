@@ -1147,6 +1147,10 @@ const EXTRA = {
   BindingAttempts: 'key window count',
   Attachments: 'attachment_id employee_id ticket_id filename mime bytes upload_url status drive_file_id created_at',
 };
+// 既有工作表之後新增的欄位：initializeDesk_ 會把缺少的欄名補在最右邊，不動原有資料
+const ADDED_COLUMNS = {
+  KnowledgeGaps: ['question_type'],
+};
 const text_ = (value, max = 500) => String(value ?? '').trim().slice(0, max);
 const json_ = value => JSON.stringify(value);
 const iso_ = () => new Date().toISOString();
@@ -1284,6 +1288,13 @@ function initializeDesk_() {
       sheet.setFrozenRows(1);
     }
   }
+  for (const [name, columns] of Object.entries(ADDED_COLUMNS)) {
+    const sheet = spreadsheet.getSheetByName(name);
+    const header = sheet.getDataRange().getValues()[0].map(String);
+    columns.filter(column => !header.includes(column)).forEach((column, i) => {
+      sheet.getRange(1, header.length + i + 1, 1, 1).setValues([[column]]);
+    });
+  }
   spreadsheet.setSpreadsheetTimeZone(ZONE);
 }
 function installDeskTrigger_() {
@@ -1363,7 +1374,7 @@ function ticketsView_(db,e,view) {
     for (const row of db.rows('KnowledgeGaps')) {
       const group=groups.get(row.group_key)||{count:0,entries:[]};
       group.count++;
-      group.entries.push({text:row.original_question,department:row.department_id,at:row.asked_at});
+      group.entries.push({text:row.original_question,department:row.department_id,at:row.asked_at,type:row.question_type||''});
       groups.set(row.group_key,group);
     }
     data.questions=[...groups.values()].reverse();
@@ -1376,7 +1387,8 @@ function contractsView_(db,e) {
 }
 function handbookView_(db,e) {
   const canPublish=canPublishHandbook_(db,e);
-  return {handbook:{version:currentHandbook_(db)[0]?.version.label || '',canPublish,versions:canPublish?handbookOptions_(db):[]}};
+  return {handbook:{version:currentHandbook_(db)[0]?.version.label || '',canPublish,versions:canPublish?handbookOptions_(db):[],
+    gapTypes:GAP_TYPES}};
 }
 function documentsView_(db,e,input) {
   const tasks=db.rows('CirculationRecipients').filter(row=>row.employee_id===e.employee_id&&['pending','read'].includes(row.status));
@@ -1425,12 +1437,16 @@ function viewData_(db,e,input) {
   if (view==='admin') return Object.assign(response,adminView_(db));
   return response;
 }
+// 轉給管理部的問題類型（員工先選類型，再用文字說明）
+const GAP_TYPES = ['不知道怎麼辦','不確定規定適不適用','遇到特殊情況','看到的規定不一致','其他／不確定'];
 function gap_(db,e,input) {
-  const question=text_(input.question,500), operation=op_(input.operation), group=question.toLowerCase().replace(/[\s？?。！!]/g,'');
-  need_(group,'請輸入問題。');
+  const type=text_(input.type,30), question=text_(input.question,1000), operation=op_(input.operation),
+    group=question.toLowerCase().replace(/[\s？?。！!]/g,'');
+  need_(GAP_TYPES.includes(type),'請選擇問題類型。');
+  need_(group,'請輸入文字說明。');
   if (!db.rows('KnowledgeGaps').some(row=>row.occurrence_id===operation)) {
     db.add('KnowledgeGaps',{occurrence_id:operation,group_key:group,employee_id:e.employee_id,department_id:e.department_id,
-      original_question:question,asked_at:iso_()});
+      original_question:question,asked_at:iso_(),question_type:type});
   }
   return {message:'已轉給管理部。'};
 }
@@ -1646,12 +1662,15 @@ const DEPLOYMENT_HTML = [
   "          node('small',['依據：內勤手冊',match.version,match.chapter,source].filter(Boolean).join(' · '),card);",
   "        }",
   "        report(matches.length?'':'手冊中查不到，可送出問題給管理部。');",
-  "        if (!matches.length) {",
-  "          const gap=node('form',undefined,results);",
-  "          field(gap,'問題','question',{required:true,value:input.query});",
-  "          const operation=uuid();",
-  "          submit(gap,'轉給管理部',async values=>{report((await rpc('gap',{...values,operation})).message);gap.remove();});",
-  "        }",
+  "        // 找不到答案、或答案看起來不適用／不一致時，都可以轉給管理部；查無結果時預設展開",
+  "        const panel=node('details',undefined,results);",
+  "        if (!matches.length) panel.open=true;",
+  "        node('summary','找不到答案或有疑問？轉給管理部',panel);",
+  "        const gap=node('form',undefined,panel);",
+  "        field(gap,'問題類型','type',{required:true,options:[['','請選擇…'],...info.gapTypes.map(name=>[name,name])]});",
+  "        field(gap,'文字說明','question',{type:'textarea',required:true,value:input.query});",
+  "        const operation=uuid();",
+  "        submit(gap,'轉給管理部',async values=>{report((await rpc('gap',{...values,operation})).message);panel.remove();});",
   "      }",
   "      submit(form,'搜尋',search);search({query:''}).catch(error=>report(error.message,true));",
   "    }",
@@ -1759,7 +1778,7 @@ const DEPLOYMENT_HTML = [
   "        for (const question of data.questions) {",
   "          const block=node('article',undefined,panel);",
   "          node('h2',question.entries[0].text+'（'+question.count+' 次）',block);",
-  "          for (const entry of question.entries) node('p',[entry.at,entry.department,entry.text].join('｜'),block);",
+  "          for (const entry of question.entries) node('p',[entry.at,entry.department,entry.type,entry.text].filter(Boolean).join('｜'),block);",
   "        }",
   "      }",
   "      for (const row of data.tickets) {",
