@@ -766,6 +766,7 @@ function employeeSave_(db, actor, input) {
 function admin_(db, actor, input) {
   need_(role_(actor) === 'admin');
   if (input.kind === 'permissions') return savePermissions_(db,actor,input);
+  if (input.kind === 'importRoster') return importRoster_(db,actor,input);
   if (input.kind === 'create' || input.kind === 'edit') return employeeSave_(db,actor,input);
   const employee = db.rows('Employees').find(row => row.employee_id === input.employee);
   need_(employee,'員工資料不存在。');
@@ -1166,6 +1167,98 @@ function publishCommonMenu_() {
   const id=config_('COMMON_MENU_ID');
   need_(/^richmenu-[a-f0-9]+$/.test(id),'圖文選單 ID 無效。');
   richMenuRequest_('/user/all/richmenu/'+id,{method:'post'});
+}
+
+// RosterImport.gs
+// 從試算表匯入員工名冊（只新增、不覆蓋）
+// 管理員把員工名冊整張貼到台帳試算表的「名冊匯入」工作表（第一列為欄名，欄名與人資的員工名冊相同），
+// 在「員工與權限管理」按「檢查名冊」預覽，再按「確認新增」：
+//   • 員工編號已在 Employees 的人 → 略過（不會改動已建立的資料與 LINE 綁定）
+//   • 新員工 → 加在 Employees 最下方
+//   • 「職務」為公文傳閱職務、且在職 → 加一筆 RoleAssignments（全集團 *）；該職務已有其他在職承接人時略過並提醒
+const ROSTER_SHEET = '名冊匯入';
+const ROSTER_COMPANY = {'森川管理顧問':'SM','森川數位':'SD','森川人力':'SH','SM':'SM','SD':'SD','SH':'SH'};
+const ROSTER_ROLE = {'一般同仁':'employee','一般員工':'employee','主管':'manager','管理部專員':'management_staff','管理員':'admin',
+  'employee':'employee','manager':'manager','management_staff':'management_staff','admin':'admin'};
+
+function rosterDate_(value) {
+  const text = text_(value, 40);
+  if (!text || /^nan$/i.test(text)) return '';
+  if (/^\d{4}-\d{2}-\d{2}T/.test(text)) return day_(new Date(text));  // 試算表的日期儲存格（db_ 轉成 ISO）→ 台北日期
+  const date = text.replace(/\//g, '-').replace(/-(\d)(?=-|$)/g, '-0$1');
+  return dateValue_(date) ? date : null;
+}
+function rosterPlan_(db) {
+  let source;
+  try { source = db.rows(ROSTER_SHEET); }
+  catch (_) { fail_('找不到「' + ROSTER_SHEET + '」工作表。請在台帳試算表新增這個工作表，並貼上員工名冊（第一列為欄名）。'); }
+  const people = db.rows('Employees'), existing = new Set(people.map(row => String(row.employee_id).toUpperCase()));
+  const departments = new Map();
+  for (const [code, name] of DEPARTMENTS) { departments.set(name, [code, name]); departments.set(code, [code, name]); }
+  for (const row of people) if (row.department_id) departments.set(row.department_name || row.department_id, [row.department_id, row.department_name || row.department_id]);
+  const holders = new Map(assignments_(db).filter(row => row.scope_type === 'company' && row.scope_id === '*')
+    .map(row => [row.role_code + '|' + row.employee_id, row]));
+  const plan = {add:[], skip:[], errors:[], warnings:[], assignments:[]}, seen = new Set(), newDuties = new Map();
+  for (const row of source) {
+    const get = key => { const value = text_(row[key], 200); return /^nan$/i.test(value) ? '' : value; };
+    const id = get('員工編號').toUpperCase(), name = get('姓名'), line = '第 ' + (row.$row + 1) + ' 列 ' + (id || '（無編號）') + ' ' + name;
+    if (!id && !name) continue;
+    const problems = [];
+    if (!/^[A-Z0-9_-]{2,20}$/.test(id)) problems.push('員工編號格式不正確');
+    if (seen.has(id)) problems.push('員工編號在名冊中重複');
+    seen.add(id);
+    if (existing.has(id)) { plan.skip.push(line + '（已建立，略過）'); continue; }
+    const company = ROSTER_COMPANY[get('子公司')], department = departments.get(get('部門')), role = ROSTER_ROLE[get('身分')];
+    const status = get('狀態') || '在職', hire = rosterDate_(row['到職日']), leave = rosterDate_(row['離職日']);
+    if (!name) problems.push('缺少姓名');
+    if (!company) problems.push('子公司「' + get('子公司') + '」無法對應');
+    if (!department) problems.push('部門「' + get('部門') + '」不在部門清單');
+    if (!role) problems.push('身分「' + get('身分') + '」無法對應（一般同仁／主管／管理部專員／admin）');
+    if (!EMPLOYMENT_STATUS.includes(status)) problems.push('狀態須為在職或離職');
+    if (hire === null) problems.push('到職日格式不正確');
+    if (leave === null) problems.push('離職日格式不正確');
+    const email = get('Email');
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) problems.push('Email 格式不正確');
+    if (problems.length) { plan.errors.push(line + '：' + problems.join('、')); continue; }
+    const sameName = people.find(person => person.name === name);
+    if (sameName) plan.warnings.push(line + '：台帳已有同名的 ' + sameName.employee_id + '，請確認不是同一人');
+    plan.add.push({employee_id:id, name, company_code:company, department_id:department[0], department_name:department[1],
+      job_title:get('職稱'), access_role:role, employment_status:status, extension:get('分機'), mobile:get('手機'),
+      mailing_address:get('通訊地址'), email, hire_date:hire || '', termination_date:status === '離職' ? leave || day_() : '',
+      line_user_id:'', line_bound_at:''});
+    const duty = get('職務');
+    if (!duty || status !== '在職') continue;
+    if (!docRoles_().includes(duty)) { plan.warnings.push(line + '：職務「' + duty + '」不是公文傳閱職務，未建立指派'); continue; }
+    const current = [...holders.values()].find(entry => entry.role_code === duty && active_(people.find(p => p.employee_id === entry.employee_id)));
+    if (current || newDuties.has(duty)) {
+      plan.warnings.push(line + '：職務「' + duty + '」已由 ' + (current ? current.employee_id : newDuties.get(duty)) + ' 承接，未重複指派（需要時請到「調整公文職務」處理）');
+      continue;
+    }
+    newDuties.set(duty, id);
+    plan.assignments.push({role_code:duty, employee_id:id});
+  }
+  return plan;
+}
+// input.preview = true：只檢查不寫入；否則有任何錯誤就不匯入
+function importRoster_(db, actor, input) {
+  need_(role_(actor) === 'admin');
+  const operation = op_(input.operation);
+  if (db.rows('AuditLog').some(row => row.operation_id === operation)) return {message:'已匯入。'};
+  const plan = rosterPlan_(db);
+  const summary = {add:plan.add.map(row => row.employee_id + ' ' + row.name + '（' + row.department_name + '・' + row.employment_status + '）'),
+    skip:plan.skip, errors:plan.errors, warnings:plan.warnings,
+    assignments:plan.assignments.map(row => row.role_code + ' → ' + row.employee_id)};
+  if (input.preview) return {preview:summary};
+  need_(!plan.errors.length, '名冊有 ' + plan.errors.length + ' 列資料有誤，請先修正「' + ROSTER_SHEET + '」工作表再匯入。');
+  need_(plan.add.length, '沒有需要新增的員工（名冊裡的人都已建立）。');
+  const now = iso_();
+  for (const row of plan.add) db.add('Employees', {...row, updated_at:now});
+  for (const row of plan.assignments) db.add('RoleAssignments', {assignment_id:id_(), role_code:row.role_code, role_name:row.role_code,
+    scope_type:'company', scope_id:'*', employee_id:row.employee_id, starts_at:now, updated_at:now});
+  audit_(db, actor.employee_id, operation, 'roster_imported', 'employee', ROSTER_SHEET, {},
+    {added:plan.add.length, skipped:plan.skip.length, assignments:plan.assignments.length});
+  return {message:'已新增 ' + plan.add.length + ' 位員工、' + plan.assignments.length + ' 筆公文職務；略過已建立的 ' + plan.skip.length + ' 位。' +
+    '要使用 LINE 的人，請發一次性綁定碼。'};
 }
 
 // Schedule.gs
@@ -2931,7 +3024,39 @@ const DEPLOYMENT_HTML = [
   "    const ROLE_NAMES={employee:'一般員工',manager:'主管',management_staff:'管理部專員',admin:'管理員'};",
   "    const AUDIT_NAMES={binding_code_issued:'發一次性綁定碼',line_bound:'完成 LINE 綁定',assignment_changed:'調整職務或權限',unbind:'解除綁定',line_test:'測試 LINE 通知',",
   "      deactivate:'離職停用',role:'變更角色／部門',employee_created:'新增員工',employee_updated:'編輯員工資料',",
-  "      role_permissions:'調整系統角色權限',role_permissions_reset:'還原預設角色權限'};",
+  "      role_permissions:'調整系統角色權限',role_permissions_reset:'還原預設角色權限',roster_imported:'從名冊匯入員工'};",
+  "    /* 從試算表「名冊匯入」工作表批次新增員工：先檢查（預覽），確認後才寫入；已建立的員工編號會略過 */",
+  "    function rosterImport(data) {",
+  "      const box=el('details','card more',undefined,page);box.style.marginTop='0';",
+  "      node('summary','從試算表匯入員工名冊（只新增，不覆蓋）',box);",
+  "      el('p','muted small','在台帳試算表新增一個「名冊匯入」工作表，把人資的員工名冊整張貼上（第一列為欄名：員工編號、姓名、子公司、部門、職稱、身分、職務、分機、手機、通訊地址、Email、到職日、狀態、離職日）。已建立的員工編號會自動略過，新員工加在最下方。',box);",
+  "      const result=node('div',undefined,box);",
+  "      const actions=el('div','actions',undefined,box);",
+  "      const list=(title,items,cls)=>{",
+  "        if (!items.length) return;",
+  "        const block=el('div','callout '+(cls||''),undefined,result);node('b',title+'（'+items.length+'）',block);",
+  "        const ul=node('ul',undefined,block);ul.style.margin='.3rem 0 0';ul.style.paddingLeft='1.2rem';",
+  "        for (const item of items) node('li',item,ul);",
+  "      };",
+  "      button(actions,'檢查名冊',async()=>{",
+  "        report('檢查名冊中…');",
+  "        const {preview}=await rpc('admin',{kind:'importRoster',preview:true,operation:uuid()});",
+  "        result.replaceChildren();report('');",
+  "        list('資料有誤，請修正後再匯入',preview.errors,'warn');",
+  "        list('將新增的員工',preview.add,'info');",
+  "        list('將建立的公文職務',preview.assignments,'info');",
+  "        list('請留意',preview.warnings,'warn');",
+  "        list('已建立、略過',preview.skip,'');",
+  "        if (!preview.add.length&&!preview.errors.length) el('p','muted','名冊裡的人都已建立，沒有需要新增的員工。',result);",
+  "        if (preview.errors.length||!preview.add.length) return;",
+  "        const go=el('div','actions',undefined,result), operation=uuid();",
+  "        button(go,'確認新增 '+preview.add.length+' 位員工',async()=>{",
+  "          if (!confirm('確認新增 '+preview.add.length+' 位員工到員工名冊？')) return;",
+  "          const done=await rpc('admin',{kind:'importRoster',operation});",
+  "          await load(data.view,data.auditPeriod,true);report(done.message);",
+  "        });",
+  "      },'secondary');",
+  "    }",
   "    /* 系統角色權限：先選 4 個系統角色其中一個，勾選這個角色可用的功能後單獨儲存（只有管理員看得到） */",
   "    let permissionOpen=false, permissionRole='employee';  // 儲存後重新整理時，維持展開狀態與選中的角色",
   "    function permissionMatrix(data) {",
@@ -3203,6 +3328,7 @@ const DEPLOYMENT_HTML = [
   "        await load(data.view,data.auditPeriod);report(result.message);",
   "      },actions);",
   "",
+  "      rosterImport(data);",
   "      permissionMatrix(data);",
   "",
   "      const audit=el('section','card',undefined,page);",
