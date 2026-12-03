@@ -774,6 +774,40 @@ function admin_(db, actor, input) {
     {role:role_(employee),department:employee.department_id,active:active_(employee),line:employee.line_user_id});
   return {message:'已儲存。'};
 }
+// 測試 LINE 通知：立即推播一則測試訊息，回報 LINE 的處理結果（不經排程佇列）
+function lineTest_(claim, input) {
+  const db = db_(), actor = actor_(db,claim);
+  need_(role_(actor) === 'admin');
+  const target = db.rows('Employees').find(row => row.employee_id === text_(input.employee,20));
+  need_(target && active_(target),'找不到在職的員工。');
+  need_(target.line_user_id,target.name+' 尚未綁定 LINE，無法測試。請先發一次性綁定碼。');
+  need_(optional_('LINE_ACCESS_TOKEN'),'尚未設定 LINE_ACCESS_TOKEN，無法傳送 LINE 通知。');
+  const cache = CacheService.getScriptCache(), key = 'linetest:'+target.employee_id;
+  need_(!cache.get(key),'剛測試過，請 1 分鐘後再試。');
+  cache.put(key,'1',60);
+  const token = config_('LINE_ACCESS_TOKEN'), headers = {Authorization:'Bearer '+token};
+  const call = (url, options) => { try { return UrlFetchApp.fetch(url,{muteHttpExceptions:true,...options,headers}).getResponseCode(); } catch (_) { return 0; } };
+  // 1) 先確認對方是否加官方帳號為好友（未加好友或已封鎖時 LINE 回 404）
+  const profile = call('https://api.line.me/v2/bot/profile/'+encodeURIComponent(target.line_user_id),{method:'get'});
+  let status = profile, result;
+  if (profile === 200) {
+    const time = Utilities.formatDate(new Date(),ZONE,'yyyy-MM-dd HH:mm');
+    status = call('https://api.line.me/v2/bot/message/push',{method:'post',contentType:'application/json',
+      payload:json_({to:target.line_user_id,messages:[{type:'text',text:'【森川內勤服務台】LINE 通知測試\n'+target.name+' 您好，收到這則訊息代表系統可以正常通知您，不需要回覆。\n（'+time+' 由 '+actor.name+' 發送）'}]})});
+  }
+  if (profile === 404) result = {ok:false,message:target.name+' 沒有加官方帳號好友，或已封鎖官方帳號，收不到通知。請對方加回好友後再測試。'};
+  else if (status === 200) result = {ok:true,message:'LINE 已接受測試訊息，請 '+target.name+' 確認是否收到。'};
+  else if (status === 401 || status === 403) result = {ok:false,message:'LINE 存取權杖無效或權限不足（HTTP '+status+'），請檢查 LINE_ACCESS_TOKEN。'};
+  else if (status === 429) result = {ok:false,message:'LINE 本月訊息額度已用完或傳送太頻繁（HTTP 429）。'};
+  else if (status === 400) result = {ok:false,message:'LINE 拒絕這個帳號（HTTP 400），綁定資料可能有誤，建議解除綁定後重新綁定。'};
+  else result = {ok:false,message:status?'LINE 傳送失敗（HTTP '+status+'），請稍後再試。':'無法連線到 LINE，請稍後再試。'};
+  locked_(() => {
+    const db2 = db_();
+    audit_(db2,actor.employee_id,op_(input.operation),'line_test','employee',target.employee_id,null,{ok:result.ok,status});
+    db2.commit();
+  });
+  return result;
+}
 
 // Requests.gs
 const TYPE_LABEL = {equipment_repair:'設備報修',supplies:'備品領用',asset_change:'固定資產異動',telecom:'電信線路'};
@@ -1572,6 +1606,7 @@ function desk(token,input) {
   }
   need_(optional_('ENABLE_WRITES')==='true','系統正在切換，暫停更新。');
   if (action==='publishHandbook') return publishHandbook_(claim,input);
+  if (action==='lineTest') return lineTest_(claim,input);
   if (action==='fileStatus'||action==='fileChunk') return transferFile_(claim,input);
   return locked_(()=>{
     const db=db_();
@@ -2564,7 +2599,7 @@ const DEPLOYMENT_HTML = [
   "",
   "    /* ---------- 員工與權限 ---------- */",
   "    const ROLE_NAMES={employee:'一般員工',manager:'主管',management_staff:'管理部專員',admin:'管理員'};",
-  "    const AUDIT_NAMES={binding_code_issued:'發一次性綁定碼',line_bound:'完成 LINE 綁定',assignment_changed:'調整職務或權限',unbind:'解除綁定',",
+  "    const AUDIT_NAMES={binding_code_issued:'發一次性綁定碼',line_bound:'完成 LINE 綁定',assignment_changed:'調整職務或權限',unbind:'解除綁定',line_test:'測試 LINE 通知',",
   "      deactivate:'離職停用',role:'變更角色／部門',employee_created:'新增員工',employee_updated:'編輯員工資料'};",
   "    const COMPANIES=[['SM','SM 森川管理顧問'],['SD','SD 森川數位'],['SH','SH 森川人力']];",
   "    function admin(data) {",
@@ -2577,22 +2612,49 @@ const DEPLOYMENT_HTML = [
   "      const filter=field(tools,'','filter',{options:[['在職','只看在職'],['離職','只看離職'],['全部','全部']]});",
   "      filter.parentElement.style.margin='0';filter.setAttribute('aria-label','在職狀態篩選');",
   "      button(tools,'＋ 新增員工',()=>openEditor(null),'secondary');",
+  "      // 部門分類：依部門篩選；選「全部部門」時依部門分組顯示",
+  "      const deptBar=el('div','filters',undefined,roster);deptBar.style.margin='.6rem 0 .2rem';",
   "      const list=node('div',undefined,roster);",
   "      const editorBox=node('div',undefined,page);",
+  "      const deptOrder=new Map(data.departments.map(([code],i)=>[code,i]));",
+  "      let deptPick='';",
+  "      function drawBar(rows) {",
+  "        deptBar.replaceChildren();",
+  "        const counts=new Map();",
+  "        for (const p of rows) counts.set(p.department||'',(counts.get(p.department||'')||0)+1);",
+  "        if (deptPick&&!counts.has(deptPick)) deptPick='';",
+  "        const chips=[['','全部部門',rows.length],...[...counts].sort(([a],[b])=>(deptOrder.get(a)??999)-(deptOrder.get(b)??999))",
+  "          .map(([code,count])=>[code,code?dept(code):'未分部門',count])];",
+  "        for (const [code,label,count] of chips) {",
+  "          const chip=button(deptBar,label+' '+count,()=>{deptPick=code;drawList();},'filter');",
+  "          chip.setAttribute('aria-pressed',String(code===deptPick));",
+  "        }",
+  "      }",
+  "      function personRow(p,parent) {",
+  "        const row=el('div','card-head',undefined,parent);row.style.cssText='padding:.6rem 0;border-top:1px solid var(--line);margin:0';",
+  "        const info=node('div',undefined,row);",
+  "        node('b',p.id+'　'+p.name,info);",
+  "        const chips=el('div','meta',undefined,info);chips.style.margin='.25rem 0 0';",
+  "        el('span','',dept(p.department)+(p.title?'・'+p.title:''),chips);",
+  "        badge(chips,ROLE_NAMES[p.role]||p.role,'violet');",
+  "        badge(chips,p.active?'在職':'離職',p.active?'ok':'gray');",
+  "        if (p.active) badge(chips,p.bound?'已綁定 LINE':'未綁定 LINE',p.bound?'info':'warn');",
+  "        const ops=el('div','actions',undefined,row);ops.style.margin='0';ops.style.flexWrap='nowrap';",
+  "        if (p.active&&p.bound) button(ops,'測試 LINE',()=>testLine(p.id),'ghost');",
+  "        button(ops,'編輯',()=>openEditor(p),'ghost');",
+  "      }",
   "      function drawList() {",
   "        list.replaceChildren();",
-  "        const rows=data.people.filter(p=>filter.value==='全部'||(filter.value==='在職')===p.active);",
-  "        if (!rows.length) {el('p','muted',filter.value==='離職'?'沒有離職的員工。':'沒有符合的員工。',list);return;}",
-  "        for (const p of rows) {",
-  "          const row=el('div','card-head',undefined,list);row.style.cssText='padding:.6rem 0;border-top:1px solid var(--line);margin:0';",
-  "          const info=node('div',undefined,row);",
-  "          node('b',p.id+'　'+p.name,info);",
-  "          const chips=el('div','meta',undefined,info);chips.style.margin='.25rem 0 0';",
-  "          el('span','',dept(p.department)+(p.title?'・'+p.title:''),chips);",
-  "          badge(chips,ROLE_NAMES[p.role]||p.role,'violet');",
-  "          badge(chips,p.active?'在職':'離職',p.active?'ok':'gray');",
-  "          if (p.active) badge(chips,p.bound?'已綁定 LINE':'未綁定 LINE',p.bound?'info':'warn');",
-  "          button(row,'編輯',()=>openEditor(p),'ghost');",
+  "        const byStatus=data.people.filter(p=>filter.value==='全部'||(filter.value==='在職')===p.active);",
+  "        drawBar(byStatus);",
+  "        if (!byStatus.length) {el('p','muted',filter.value==='離職'?'沒有離職的員工。':'沒有符合的員工。',list);return;}",
+  "        if (deptPick) {for (const p of byStatus.filter(p=>(p.department||'')===deptPick)) personRow(p,list);return;}",
+  "        const groups=new Map();",
+  "        for (const p of byStatus) {const key=p.department||'';if (!groups.has(key)) groups.set(key,[]);groups.get(key).push(p);}",
+  "        for (const [code,people] of [...groups].sort(([a],[b])=>(deptOrder.get(a)??999)-(deptOrder.get(b)??999))) {",
+  "          const title=el('h3','',(code?dept(code):'未分部門')+'（'+people.length+' 人）',list);",
+  "          title.style.cssText='margin:1rem 0 .2rem;font-size:.95rem;color:var(--brand)';",
+  "          for (const p of people) personRow(p,list);",
   "        }",
   "      }",
   "      filter.addEventListener('change',drawList);drawList();",
@@ -2633,6 +2695,13 @@ const DEPLOYMENT_HTML = [
   "        },actions);",
   "        button(actions,'取消',()=>editorBox.replaceChildren(),'ghost');",
   "        form.scrollIntoView({behavior:'smooth',block:'start'});",
+  "      }",
+  "",
+  "      /* 測試 LINE 通知：立即推播一則測試訊息，並顯示 LINE 的回應 */",
+  "      async function testLine(id) {",
+  "        report('正在傳送測試訊息給 '+name(id)+'…');",
+  "        const result=await rpc('lineTest',{employee:id,operation:uuid()});",
+  "        report(result.message,!result.ok);",
   "      }",
   "",
   "      /* 員工編號：即時檢查重複，並可自動帶出下一個編號（依字首，例如 E003 → E004） */",
@@ -2685,7 +2754,7 @@ const DEPLOYMENT_HTML = [
   "      const employee=field(grid,'員工','employee',{wide:true,options:data.people.filter(p=>p.active).map(row=>[row.id,row.id+'　'+row.name+'（'+dept(row.department)+'）'])});",
   "      const current=el('div','chips wide',undefined,grid);current.style.marginTop='-.4rem';",
   "      const kind=field(grid,'管理操作','kind',{wide:true,options:[['code','發一次性綁定碼'],['executive','調整老闆摘要權限'],",
-  "        ['assignment','調整公文職務'],['unbind','解除綁定']]});",
+  "        ['lineTest','測試 LINE 通知'],['assignment','調整公文職務'],['unbind','解除綁定']]});",
   "      const position=field(grid,'公文職務','position',{options:data.positions});",
   "      const company=field(grid,'公文職務子公司','company',{options:[['*','全部子公司'],...COMPANIES]});",
   "      const enabled=field(grid,'授權（取消勾選代表撤銷）','enabled',{type:'checkbox',wide:true});",
@@ -2709,6 +2778,7 @@ const DEPLOYMENT_HTML = [
   "      const actions=el('div','actions',undefined,form);",
   "      submit(form,'執行',async values=>{",
   "        if (values.kind==='unbind'&&!confirm('確認解除 '+name(values.employee)+' 的 LINE 綁定？')) {report('已取消。');return;}",
+  "        if (values.kind==='lineTest') {await testLine(values.employee);return;}",
   "        const result=await rpc('admin',{...values,enabled:values.enabled==='on',operation:uuid()});",
   "        if (result.code) {report('一次性綁定碼：'+result.code+'（24 小時內有效）');return;}",
   "        await load(data.view);report(result.message);",
