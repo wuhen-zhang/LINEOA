@@ -653,6 +653,9 @@ function card_(db, e) {
 function queueCard_(db, e, operation) {
   if (e.line_user_id && active_(e)) queue_(db,e,'role_card',operation,null);
 }
+// 部門選單：[部門代碼, 部門名稱]（員工與權限管理的下拉選單，依這個順序顯示）
+const DEPARTMENTS = [['GM','總經理室'],['ADM','管理部'],['HR','人資部'],['FIN','財會部'],
+  ['OPS','營運部'],['SALES','業務部'],['MKT','行銷部'],['IT','資訊部']];
 const EMPLOYMENT_STATUS = ['在職','離職'];
 const ACCESS_ROLES = ['employee','manager','management_staff','admin'];
 // 離職的後續處理：處理中的工單退回待處理、作廢綁定碼、解除 LINE 綁定
@@ -683,7 +686,8 @@ function employeeSave_(db, actor, input) {
   need_(/^[A-Z0-9_-]{1,30}$/.test(department),'部門代碼只能用英文字母與數字。');
   need_(ACCESS_ROLES.includes(access),'請選擇系統角色。');
   need_(EMPLOYMENT_STATUS.includes(status),'請選擇在職或離職。');
-  const departmentName = text_(input.department_name,50) || people.find(row => row.department_id === department)?.department_name || '';
+  const departmentName = text_(input.department_name,50) || DEPARTMENTS.find(([code]) => code === department)?.[1] ||
+    people.find(row => row.department_id === department)?.department_name || '';
   need_(departmentName,'新部門請填寫部門名稱。');
   const hire = text_(input.hire_date,10), email = text_(input.email,120);
   need_(!hire || dateValue_(hire),'到職日格式不正確。');
@@ -1517,7 +1521,10 @@ function adminView_(db) {
     // 編輯用的基本資料（此畫面只有系統管理員看得到）
     company:row.company_code,departmentName:row.department_name,title:row.job_title,extension:row.extension,
     mobile:row.mobile,email:row.email,hireDate:row.hire_date,terminationDate:row.termination_date}));
-  return {people,positions:positions_(),departments:[...new Set(people.map(row=>row.department).filter(Boolean))],
+  // 部門選單：固定部門在前，名冊裡其他既有部門接在後面
+  const departments=new Map(DEPARTMENTS);
+  for (const row of people) if (row.department&&!departments.has(row.department)) departments.set(row.department,row.departmentName||row.department);
+  return {people,positions:positions_(),departments:[...departments],
     audit:db.rows('AuditLog').filter(row=>row.target_type==='employee').slice(-50).reverse()
       .map(row=>({at:row.occurred_at,actor:row.actor_employee_id,target:row.target_id,action:row.action,before:row.before_json,after:row.after_json}))};
 }
@@ -1526,7 +1533,7 @@ function viewData_(db,e,input) {
   need_(visible_(db,e,view));
   const response={view,title:VIEWS[view],name:e.name,nav:NAV.filter(([key])=>visible_(db,e,key)),links:chooseCard_(db,e).map(key=>[key,VIEWS[key]]),
     // 部門代碼 → 中文名稱（新版介面用來顯示部門名稱）
-    deptNames:Object.fromEntries(db.rows('Employees').filter(row=>row.department_id).map(row=>[row.department_id,row.department_name||row.department_id]))};
+    deptNames:Object.fromEntries([...DEPARTMENTS,...db.rows('Employees').filter(row=>row.department_id).map(row=>[row.department_id,row.department_name||row.department_id])])};
   if (['tickets','department','approvals','office'].includes(view)) return Object.assign(response,ticketsView_(db,e,view));
   if (['overview','stats','overdue','progress','monthly'].includes(view)) {
     return Object.assign(response,{summary:summary_(db,view,monthOf_(input.month))});
@@ -2600,8 +2607,8 @@ const DEPLOYMENT_HTML = [
   "        if (creating) idField(grid,data.people);",
   "        req('姓名','name',{value:person?.name});",
   "        req('子公司','company',{options:[['','請選擇'],...COMPANIES],value:person?.company||''});",
-  "        const depts=[...new Map(data.people.filter(p=>p.department).map(p=>[p.department,p.departmentName||p.department]))];",
-  "        const dep=req('部門','department',{options:[['','請選擇'],...depts.map(([code,label])=>[code,label+'（'+code+'）']),['__new','＋ 新增部門…']],",
+  "        const depts=data.departments;",
+  "        const dep=req('部門','department',{options:[['','請選擇'],...depts,['__new','＋ 新增部門…']],",
   "          value:person?.department||''});",
   "        const newCode=field(grid,'新部門代碼','new_department',{placeholder:'英文或數字，例如：IT'}), newName=field(grid,'新部門名稱','department_name',{placeholder:'例如：資訊部'});",
   "        const syncDept=()=>{const isNew=dep.value==='__new';for (const input of [newCode,newName]) {input.parentElement.style.display=isNew?'':'none';input.required=isNew;}};",
