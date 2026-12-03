@@ -6,15 +6,29 @@ const ROUTING = {
   tax:['財會部主管'], legal:['法務','總經理'], telecom:['電信承辦','業務部主管'],
   customer:['業務部主管','營運部主管'], manual:[],
 };
+// 手冊 8.2「其他」類由管理部人工判斷時，可額外指定的職務（不在對照表內）。
+const MANUAL_ROLES = ['管理部主管'];
+const docRoles_ = () => [...new Set([...Object.values(ROUTING).flat(), ...MANUAL_ROLES])];
 function normalizeRef_(value) {
   return text_(value,160).normalize('NFKC').toUpperCase().replace(/[\s－—–-]/g,'');
+}
+function normalizeName_(value) {
+  return text_(value,160).normalize('NFKC').replace(/\s/g,'');
+}
+// 手冊 8.2「專案」：對方為合約歸檔表中「客服專案服務契約」的客戶。
+// 歸檔表的「類型」欄只有 服務／採購 等，契約種類寫在合約名稱，所以兩欄都要比對。
+function isCustomer_(db,agency) {
+  const name=normalizeName_(agency);
+  return !!name && db.rows('Contracts').some(row=>
+    (row.contract_type==='客服專案服務契約'||String(row.contract_name).includes('客服專案服務契約')) &&
+    normalizeName_(row.counterparty_name)===name);
 }
 function routeDoc_(db,agency,subject) {
   if (/勞動部|勞動局|勞工局/.test(agency)) return /職業安全|勞動檢查/.test(subject)?'safety':'labor';
   if (/財政部|國稅局/.test(agency)) return 'tax';
   if (/法院|律師事務所/.test(agency)) return 'legal';
   if (/國家通訊傳播委員會|電信|台灣大哥大/.test(agency)) return 'telecom';
-  if (db.rows('Contracts').some(row=>row.contract_type==='客服專案服務契約'&&row.counterparty_name===agency)) return 'customer';
+  if (isCustomer_(db,agency)) return 'customer';
   return 'manual';
 }
 function docHolder_(db,role,company) {
@@ -52,7 +66,7 @@ function scanDoc_() {
       const repeated=normalized&&db.rows('Documents').some(row=>row.issuer_ref_normalized===normalized&&row.intake_status!=='duplicate');
       db.add('Documents',{document_id:id_(),drive_file_id:file.getId(),drive_file_name:file.getName(),received_date:day_(),
         issuing_agency:agency,issuer_ref_original:reference,issuer_ref_normalized:normalized,subject,recipient_company_code:company,
-        category,suggested_roles_json:json_(ROUTING[category]),routing_reason:repeated?'發文字號已登記':reason,
+        category,suggested_roles_json:json_(ROUTING[category]),routing_reason:repeated?'發文字號已登記':reason||(category==='manual'?'需人工判斷':''),
         intake_status:repeated?'duplicate':'pending',updated_at:iso_()});
       db.commit();
     });
@@ -74,7 +88,7 @@ function confirmDoc_(db,e,input) {
     (row.document_no || row.intake_status==='confirmed')),'這個發文字號已登記。');
   const category=routeDoc_(db,agency,subject);
   const roles=ROUTING[category].length?ROUTING[category]:[...new Set(Array.isArray(input.roles)?input.roles:[])];
-  need_(roles.length && roles.every(role=>Object.values(ROUTING).flat().includes(role)),'請選擇正確傳閱職務。');
+  need_(roles.length && roles.every(role=>docRoles_().includes(role)),'請選擇正確傳閱職務。');
   const recipients=roles.map(role=>[role,docHolder_(db,role,company)]);
   need_(recipients.every(([,employee])=>employee),'部分職務沒有唯一的在職承接人，請管理員確認指派。');
   const year=Number(date.slice(0,4))-1911,prefix=company+'-'+year+'-';
@@ -737,7 +751,7 @@ function admin_(db, actor, input) {
     need_(active_(employee),'員工須在職。');
     const executive = input.kind === 'executive';
     const code = executive ? 'executive_summary' : text_(input.position,60);
-    need_(executive || Object.values(ROUTING).flat().includes(code),'無效公文職務。');
+    need_(executive || docRoles_().includes(code),'無效公文職務。');
     const scope = executive ? '*' : text_(input.company,10);
     need_(executive || ['*','SM','SD','SH'].includes(scope),'無效子公司。');
     const record = assignments_(db,code).find(row => row.employee_id === employee.employee_id && row.scope_type === 'company' && row.scope_id === scope);
@@ -1099,9 +1113,10 @@ function doReminders_() {
     const business=workday_(db,today)&&time>='09:00'&&time<'18:00';
     for (const doc of docs) {
       const docTasks=tasks.filter(row=>row.document_id===doc.document_id&&row.status==='pending');
-      const assigned=new Set(), recipients=new Set();
+      const assigned=new Set(), recipients=new Set(), unread=[];
       for (const task of docTasks) {
         const replacement=docHolder_(db,task.role_code,doc.recipient_company_code);
+        unread.push((replacement?replacement.name:'無承接人')+'（'+task.role_code+'）');
         if (replacement && replacement.employee_id!==task.employee_id) {
           const replacementId=id_();
           db.change('CirculationRecipients',task,{status:'superseded',superseded_at:now,replacement_task_id:replacementId});
@@ -1122,7 +1137,8 @@ function doReminders_() {
           queue_(db,employee,'document_due',doc.document_id+':'+due,{type:'text',text:'有公文即將到期，請查看待閱清單。\n'+viewURL_('documents')});
         }
         if (today>=due && docTasks.length) for (const employee of staff) {
-          queue_(db,employee,'document_escalation',doc.document_id+':'+due,{type:'text',text:'有公文已到截止日且仍待閱。\n'+viewURL_('intake')});
+          queue_(db,employee,'document_escalation',doc.document_id+':'+due,{type:'text',text:'有公文已到截止日且仍待閱。\n'+
+            doc.document_no+' '+doc.subject+'\n未讀：'+unread.join('、')+'\n'+viewURL_('intake')});
         }
       }
     }
@@ -1450,6 +1466,22 @@ function bootstrapAdmin_() {
     console.log('首次管理員綁定碼（24 小時內有效）：'+result.code);
   });
 }
+// 手冊 8.2：職務現任者以員工名冊為準。只讀不寫，在執行紀錄列出每個公文職務在各子公司實際會傳給誰，
+// 供管理員對照員工名冊的「職務」欄，再用後台「員工與權限管理」修正。名冊中每個職務全集團只有一人，建議子公司設為 *。
+function checkRoleAssignments_() {
+  const db=db_(), people=index_(db.rows('Employees'),'employee_id'), lines=[];
+  for (const role of docRoles_()) {
+    const rows=assignments_(db,role).filter(row=>row.scope_type==='company');
+    const owners=rows.map(row=>{
+      const person=people.get(row.employee_id)?.[0];
+      return (person?.name||row.employee_id)+'['+row.scope_id+']'+(active_(person)?'':'（非在職）');
+    });
+    const result=['SM','SD','SH'].map(company=>company+'：'+(docHolder_(db,role,company)?.name||'⚠ 沒有唯一在職承接人'));
+    lines.push(role+'｜指派 '+(owners.join('、')||'無')+'｜'+result.join('　'));
+  }
+  console.log(lines.join('\n'));
+  return lines;
+}
 function seedHandbook_() {
   locked_(()=>{
     const db=db_(), current=db.rows('Knowledge');
@@ -1495,7 +1527,7 @@ function summary_(db,view,month) {
   return {groups:[...groups].map(([key,count])=>({label:TYPE_LABEL[key]||key,count})),docs:docStats,month};
 }
 const monthOf_=value=>/^d{4}-(0[1-9]|1[0-2])$/.test(value||'')?value:day_().slice(0,7);
-const positions_=()=>[...new Set(Object.values(ROUTING).flat())];
+const positions_=()=>docRoles_();
 function ticketsView_(db,e,view) {
   const scope=view==='tickets'?row=>row.requester_employee_id===e.employee_id:
     view==='office'?()=>true:row=>row.requester_company_code===e.company_code&&row.requester_department_id===e.department_id&&
@@ -1544,7 +1576,10 @@ function documentsView_(db,e,input) {
   return {docs,month,today:day_(),days};
 }
 function intakeView_(db) {
+  const people=index_(db.rows('Employees'),'employee_id');
+  const pending=index_(db.rows('CirculationRecipients').filter(row=>row.status==='pending'),'document_id');
   return {docs:db.rows('Documents').slice().reverse().map(row=>({id:row.document_id,name:row.drive_file_name,number:row.document_no,
+    unread:(pending.get(row.document_id)||[]).map(task=>({name:people.get(task.employee_id)?.[0]?.name||task.employee_id,role:task.role_code})),
     agency:row.issuing_agency,subject:row.subject,reference:row.issuer_ref_original,company:row.recipient_company_code,
     status:row.intake_status,reason:row.routing_reason,roles:safeJSON_(row.suggested_roles_json,[]),circulation:row.circulation_status,
     sent:row.sent_at,due:row.due_at,received:row.received_date})),positions:positions_()};
@@ -2591,6 +2626,7 @@ const DEPLOYMENT_HTML = [
   "        metaItem(meta,'clock','收文 '+when(doc.received));",
   "        if (doc.agency) metaItem(meta,'department',doc.agency);",
   "        if (doc.circulation) metaItem(meta,'progress',doc.circulation==='open'?'傳閱中・截止 '+dayOnly(doc.due):'傳閱已結束');",
+  "        if (doc.circulation==='open' && doc.unread?.length) el('div','callout '+(Date.parse(doc.due)<Date.now()?'warn':'info'),'未讀：'+doc.unread.map(u=>u.name+'（'+u.role+'）').join('、'),card);",
   "        if (doc.reason) el('div','callout warn',doc.reason,card);",
   "        const actions=el('div','actions',undefined,card);actions.style.marginTop='.3rem';",
   "        const dl=button(actions,'下載原始公文',()=>download(doc.id,doc.number||'公文'),'ghost');dl.prepend(icon('download'));",
