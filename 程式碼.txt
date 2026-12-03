@@ -617,35 +617,46 @@ function doGet(e) {
 function binding_(db, claim, input) {
   need_(!claim.employee && !byLine_(db,claim.line),'此 LINE 已完成綁定。');
   const now = Date.now();
-  const employee = db.rows('Employees').find(row => row.employee_id === text_(input.employee,30).toUpperCase());
-  // 同時以「LINE 帳號」和「被綁定的員工」兩個維度限流，換 LINE 帳號也無法無限猜同一位員工的綁定碼
+  // 只憑一次性綁定碼找出員工：逐一比對尚未使用、未過期的綁定碼（摘要含員工編號，所以舊碼照樣有效）
+  // 綁定碼為 12 碼十六進位（約 2^48 種），配合每個 LINE 帳號 15 分鐘 5 次的限制，無法以猜測方式命中
+  const code = text_(input.code,40).normalize('NFKC').toUpperCase().replace(/[\s-]/g,'');
+  const valid = code ? db.rows('BindingCodes').find(row => row.digest && !row.used_at && Date.parse(row.expires) > now &&
+    same_(row.digest,sign_('binding:'+row.employee_id+':'+code))) : null;
+  const employee = valid && db.rows('Employees').find(row => row.employee_id === valid.employee_id);
   const limits = [[sign_('attempt:'+claim.line),5]];
-  if (employee) limits.push([sign_('attempt-employee:'+employee.employee_id),10]);
   const counters = limits.map(([key,max]) => {
     const previous = db.rows('BindingAttempts').find(row => row.key === key);
     const fresh = previous && now - Number(previous.window) < 900000;
     return {key,max,previous,window:fresh ? Number(previous.window) : now,count:fresh ? Number(previous.count) : 0};
   });
   need_(counters.every(entry => entry.count < entry.max),'嘗試次數過多，請 15 分鐘後再試。');
-  const valid = db.rows('BindingCodes').find(row => row.employee_id === employee?.employee_id);
-  if (!active_(employee) || employee.line_user_id || text_(employee.extension) !== text_(input.extension,20) ||
-      !valid?.digest || valid.used_at || Date.parse(valid.expires) <= now ||
-      !same_(valid.digest,sign_('binding:'+employee.employee_id+':'+text_(input.code,40).toUpperCase()))) {
+  if (!valid || !active_(employee) || employee.line_user_id) {
     for (const entry of counters) {
       const changes = {window:entry.window,count:entry.count+1};
       if (entry.previous) db.change('BindingAttempts',entry.previous,changes);
       else db.add('BindingAttempts',{key:entry.key,...changes});
     }
     db.commit();
-    fail_('綁定資料不符或已失效，請確認後再試。');
+    fail_('綁定碼不正確或已失效，請確認後再試，或請管理部重新發碼。');
   }
   const stamp = iso_(), operation = id_();
   db.change('BindingCodes',valid,{used_at:stamp,digest:''});
+  retireCodeAudit_(db,employee.employee_id,'used');
   db.change('Employees',employee,{line_user_id:claim.line,line_bound_at:stamp,updated_at:stamp});
   audit_(db,employee.employee_id,operation,'line_bound','employee',employee.employee_id,{}, {line_user_id:claim.line});
   queueCard_(db,employee,operation);
   db.commit();
   return {token:ticketToken_(claim.line,employee)};
+}
+// 綁定碼失效時，把操作紀錄裡的綁定碼明碼清掉，只留下狀態（used 已使用／replaced 已被新碼取代／revoked 已作廢）
+function retireCodeAudit_(db, employeeId, status) {
+  for (const row of db.rows('AuditLog')) {
+    if (row.action !== 'binding_code_issued' || row.target_id !== employeeId) continue;
+    const after = safeJSON_(row.after_json);
+    if (!after.code) continue;
+    delete after.code;
+    db.change('AuditLog',row,{after_json:json_({...after,status})});
+  }
 }
 // 選單 = 各身分可用畫面的聯集，再用 visible_ 過濾，確保選單不會出現進不去的畫面，
 // 也不會讓同時具備多種身分（例如主管同時是高階主管）的人少掉入口。
@@ -679,7 +690,7 @@ function offboard_(db, actor, employee, operation, now) {
     history_(db,actor,ticket,operation,'assignee_deactivated','處理中',{employee:employee.employee_id});
   });
   const code = db.rows('BindingCodes').find(row=>row.employee_id===employee.employee_id);
-  if (code) db.change('BindingCodes',code,{digest:'',used_at:now});
+  if (code) {db.change('BindingCodes',code,{digest:'',used_at:now});retireCodeAudit_(db,employee.employee_id,'revoked');}
   db.change('Employees',employee,{line_user_id:'',line_bound_at:'',updated_at:now});
 }
 // 新增或編輯員工基本資料（含系統角色與在職／離職）
@@ -741,7 +752,9 @@ function admin_(db, actor, input) {
     const previous = db.rows('BindingCodes').find(row => row.employee_id === employee.employee_id);
     if (previous) db.change('BindingCodes',previous,value);
     else db.add('BindingCodes',{employee_id:employee.employee_id,...value});
-    audit_(db,actor.employee_id,operation,'binding_code_issued','employee',employee.employee_id,{}, {expires:value.expires});
+    retireCodeAudit_(db,employee.employee_id,'replaced');
+    // 綁定碼明碼暫存在紀錄裡，讓管理員之後還查得到；碼被使用、取代或作廢時會清掉（retireCodeAudit_）
+    audit_(db,actor.employee_id,operation,'binding_code_issued','employee',employee.employee_id,{}, {expires:value.expires,code});
     return {code,expires:value.expires};
   }
   if (db.rows('AuditLog').some(row => row.operation_id === operation)) return {message:'已儲存。'};
@@ -770,7 +783,7 @@ function admin_(db, actor, input) {
       offboard_(db,actor,employee,operation,now);
     } else {
       const code = db.rows('BindingCodes').find(row=>row.employee_id===employee.employee_id);
-      if (code) db.change('BindingCodes',code,{digest:'',used_at:now});
+      if (code) {db.change('BindingCodes',code,{digest:'',used_at:now});retireCodeAudit_(db,employee.employee_id,'revoked');}
       db.change('Employees',employee,{line_user_id:'',line_bound_at:'',updated_at:now});
     }
   } else if (input.kind === 'role') {
@@ -1526,7 +1539,7 @@ function summary_(db,view,month) {
   }
   return {groups:[...groups].map(([key,count])=>({label:TYPE_LABEL[key]||key,count})),docs:docStats,month};
 }
-const monthOf_=value=>/^d{4}-(0[1-9]|1[0-2])$/.test(value||'')?value:day_().slice(0,7);
+const monthOf_=value=>/^\d{4}-(0[1-9]|1[0-2])$/.test(value||'')?value:day_().slice(0,7);
 const positions_=()=>docRoles_();
 function ticketsView_(db,e,view) {
   const scope=view==='tickets'?row=>row.requester_employee_id===e.employee_id:
@@ -1584,7 +1597,17 @@ function intakeView_(db) {
     status:row.intake_status,reason:row.routing_reason,roles:safeJSON_(row.suggested_roles_json,[]),circulation:row.circulation_status,
     sent:row.sent_at,due:row.due_at,received:row.received_date})),positions:positions_()};
 }
-function adminView_(db) {
+// 操作紀錄裡的綁定碼：只有仍有效（未使用、未過期、未被新碼取代）時才把碼傳給前端
+function bindingCodeState_(db,row) {
+  const after=safeJSON_(row.after_json), expires=after.expires||'';
+  if (after.status) return {state:after.status,expires};
+  const current=db.rows('BindingCodes').find(entry=>entry.employee_id===row.target_id);
+  const live=after.code&&current?.digest&&!current.used_at&&
+    same_(current.digest,sign_('binding:'+row.target_id+':'+after.code));
+  if (live&&Date.parse(current.expires)>Date.now()) return {state:'active',code:after.code,expires};
+  return {state:live||Date.parse(expires)<=Date.now()?'expired':'',expires};
+}
+function adminView_(db,input={}) {
   const people=db.rows('Employees').map(row=>({id:row.employee_id,name:row.name,department:row.department_id,
     role:role_(row),active:active_(row),bound:!!row.line_user_id,executive:executive_(db,row),
     // 編輯用的基本資料（此畫面只有系統管理員看得到）
@@ -1593,14 +1616,20 @@ function adminView_(db) {
   // 部門選單：固定部門在前，名冊裡其他既有部門接在後面
   const departments=new Map(DEPARTMENTS);
   for (const row of people) if (row.department&&!departments.has(row.department)) departments.set(row.department,row.departmentName||row.department);
-  return {people,positions:positions_(),departments:[...departments],
-    audit:db.rows('AuditLog').filter(row=>row.target_type==='employee').slice(-50).reverse()
-      .map(row=>({at:row.occurred_at,actor:row.actor_employee_id,target:row.target_id,action:row.action,before:row.before_json,after:row.after_json}))};
+  // 帳號操作紀錄篩選：period 為「YYYY」（整年）或「YYYY-MM」（單月），以台北時間判斷；未指定時顯示最近 50 筆
+  const logs=db.rows('AuditLog').filter(row=>row.target_type==='employee'&&row.occurred_at&&!isNaN(Date.parse(row.occurred_at)));
+  const period=/^\d{4}(-(0[1-9]|1[0-2]))?$/.test(input.month||'')?input.month:'';
+  const years=[...new Set([day_().slice(0,4),...logs.map(row=>day_(new Date(row.occurred_at)).slice(0,4))])].sort().reverse();
+  const picked=period?logs.filter(row=>day_(new Date(row.occurred_at)).startsWith(period)):logs;
+  return {people,positions:positions_(),departments:[...departments],auditPeriod:period,auditYears:years,auditTotal:picked.length,
+    audit:picked.slice(period?-300:-50).reverse()
+      .map(row=>({at:row.occurred_at,actor:row.actor_employee_id,target:row.target_id,action:row.action,before:row.before_json,after:row.after_json,
+        binding:row.action==='binding_code_issued'?bindingCodeState_(db,row):undefined}))};
 }
 function viewData_(db,e,input) {
   const view=getView_(input.view);
   need_(visible_(db,e,view));
-  const response={view,title:VIEWS[view],name:e.name,nav:NAV.filter(([key])=>visible_(db,e,key)),links:chooseCard_(db,e).map(key=>[key,VIEWS[key]]),
+  const response={view,title:VIEWS[view],name:e.name,employeeId:e.employee_id,nav:NAV.filter(([key])=>visible_(db,e,key)),links:chooseCard_(db,e).map(key=>[key,VIEWS[key]]),
     // 部門代碼 → 中文名稱（新版介面用來顯示部門名稱）
     deptNames:Object.fromEntries([...DEPARTMENTS,...db.rows('Employees').filter(row=>row.department_id).map(row=>[row.department_id,row.department_name||row.department_id])])};
   if (['tickets','department','approvals','office'].includes(view)) return Object.assign(response,ticketsView_(db,e,view));
@@ -1611,7 +1640,7 @@ function viewData_(db,e,input) {
   if (view==='handbook') return Object.assign(response,handbookView_(db,e));
   if (view==='documents') return Object.assign(response,documentsView_(db,e,input));
   if (view==='intake') return Object.assign(response,intakeView_(db));
-  if (view==='admin') return Object.assign(response,adminView_(db));
+  if (view==='admin') return Object.assign(response,adminView_(db,input));
   if (view==='repair') response.repair={deviceTypes:REPAIR_DEVICE_TYPES,otherType:REPAIR_OTHER_TYPE};
   return response;
 }
@@ -1696,6 +1725,8 @@ const DEPLOYMENT_HTML = [
   "    .brand-mark{width:36px;height:36px;border-radius:11px;background:rgba(255,255,255,.15);display:grid;place-items:center}",
   "    .greet{text-align:right;font-size:.84rem;line-height:1.45;color:rgba(255,255,255,.82)}",
   "    .greet b{display:block;font-size:1rem;color:#fff;font-weight:600}",
+  "    .greet .who{display:block;letter-spacing:.02em}",
+  "    .greet .who:empty{display:none}",
   "",
   "    /* 選單 */",
   "    .tabs{max-width:940px;margin:-2.5rem auto 0;padding:0 1rem;position:relative;z-index:5}",
@@ -2098,11 +2129,13 @@ const DEPLOYMENT_HTML = [
   "      office:'指派、核准、結案',intake:'確認收文並發送傳閱',admin:'綁定碼、角色與權限',repair:'設備故障報修',supplies:'申請辦公備品'};",
   "    let navKeys=['handbook','repair','supplies','assets','home','documents'];",
   "    icon('chat',document.querySelector('#brandMark'));",
-  "    function greet(name) {",
+  "    function greet(name,employeeId) {",
   "      const box=document.querySelector('#identity'), now=new Date(), h=now.getHours();",
   "      const hello=h<5?'夜深了':h<11?'早安':h<14?'午安':h<18?'午後好':'晚上好';",
   "      box.replaceChildren();",
   "      node('b',hello+'，'+name,box);",
+  "      // 姓名底下：員工編號",
+  "      el('span','who',employeeId?'員編 '+employeeId:'',box);",
   "      el('span','date',(now.getMonth()+1)+' 月 '+now.getDate()+' 日・星期'+WEEK[now.getDay()],box);",
   "    }",
   "    // 導覽列：不放「我的服務」，最後一個固定是「返回首頁」（回到我的服務頁）",
@@ -2142,23 +2175,29 @@ const DEPLOYMENT_HTML = [
   "        return c;",
   "      }));",
   "    }",
-  "    async function load(view,month) {",
-  "      const current=++renderId;",
+  "    // keep=true：同一頁切換篩選用。不換成載入畫面、也不捲回頂部，畫面停在原本的位置",
+  "    async function load(view,month,keep=false) {",
+  "      const current=++renderId, y=window.scrollY;",
   "      if (!status.hidden&&status.classList.contains('error')) report('');",
-  "      skeleton();",
+  "      const settle=()=>{page.style.opacity='';page.style.pointerEvents='';page.style.minHeight='';};",
+  "      if (keep) {page.style.opacity='.55';page.style.pointerEvents='none';page.style.minHeight=page.offsetHeight+'px';}",
+  "      else {settle();skeleton();}",
   "      try {",
   "        const data=await rpc('view',{view,month});",
   "        if (renderId!==current) return;",
   "        if (data.deptNames) deptNames=data.deptNames;",
   "        page.replaceChildren();",
-  "        greet(data.name);",
+  "        greet(data.name,data.employeeId);",
   "        renderNav(data);",
   "        document.body.classList.toggle('home-view',data.view==='home');",
   "        const h1=node('h1',undefined,page);icon(data.view,el('span','h-icon',undefined,h1));h1.append(data.title);",
   "        render(data);",
-  "        window.scrollTo({top:0});",
+  "        settle();",
+  "        window.scrollTo({top:keep?y:0});",
   "      } catch(error) {",
   "        if (renderId!==current) return;",
+  "        settle();",
+  "        if (keep) {report(error.message||String(error),true);return;}",
   "        page.replaceChildren();empty(page,'頁面暫時無法載入，請稍後再試。','clock');",
   "        report(error.message||String(error),true);",
   "      }",
@@ -2530,7 +2569,7 @@ const DEPLOYMENT_HTML = [
   "        const box=el('div','card',undefined,page);",
   "        const month=field(box,'選擇月份','month',{type:'month',value:data.summary.month});",
   "        month.parentElement.style.margin='0';",
-  "        month.addEventListener('change',()=>load(data.view,month.value));",
+  "        month.addEventListener('change',()=>load(data.view,month.value,true));",
   "      }",
   "      if (['overview','progress'].includes(data.view)) {",
   "        const docs=data.summary.docs, stats=el('div','stats',undefined,page);",
@@ -2577,7 +2616,7 @@ const DEPLOYMENT_HTML = [
   "      node('h2',pending?'你有 '+pending+' 份待閱公文':'公文都看完了，辛苦了！',head);",
   "      const month=field(head,'','month',{type:'month',value:data.month});",
   "      month.parentElement.style.margin='0';month.style.marginTop='0';month.setAttribute('aria-label','月份');",
-  "      month.addEventListener('change',()=>load(data.view,month.value));",
+  "      month.addEventListener('change',()=>load(data.view,month.value,true));",
   "      const cal=el('div','calendar',undefined,top);",
   "      for (const label of WEEK) el('div','dow',label,cal);",
   "      for (let blank=0;blank<(data.days[0]?.weekday||0);blank++) node('span',undefined,cal);",
@@ -2744,10 +2783,24 @@ const DEPLOYMENT_HTML = [
   "        req('系統角色','role',{options:Object.entries(ROLE_NAMES),value:person?.role||'employee'});",
   "        req('在職狀態','status',{options:[['在職','在職'],['離職','離職']],value:creating||person.active?'在職':'離職',",
   "          hint:creating?'':'改成離職會解除 LINE 綁定，處理中的工單退回待處理。'});",
-  "        field(grid,'分機','extension',{value:person?.extension||'',hint:'首次綁定 LINE 時需要輸入'});",
+  "        field(grid,'分機（選填）','extension',{value:person?.extension||''});",
   "        field(grid,'手機','mobile',{value:person?.mobile||''});",
   "        field(grid,'Email','email',{type:'email',value:person?.email||''});",
-  "        field(grid,'到職日','hire_date',{type:'date',value:person?.hireDate||''});",
+  "        const hire=field(grid,'到職日','hire_date',{type:'date',value:person?.hireDate||''});",
+  "        // 到職日底下顯示資歷（幾年幾個月）：在職算到今天，已離職算到離職日；改日期時即時更新",
+  "        const tenure=el('span','hint',undefined,hire.parentElement);",
+  "        const showTenure=()=>{",
+  "          const start=new Date(hire.value+'T00:00:00'), end=new Date(String(person?.terminationDate||'').slice(0,10)+'T00:00:00');",
+  "          const until=person?.terminationDate&&!isNaN(end)?end:new Date(new Date().toDateString());",
+  "          if (!hire.value||isNaN(start)) {tenure.textContent='';return;}",
+  "          if (until<start) {tenure.textContent='尚未到職（'+Math.round((start-until)/86400000)+' 日後到職）';return;}",
+  "          // 滿月才算一個月（例：3/15 到職，4/14 仍是未滿 1 個月）",
+  "          const months=(until.getFullYear()-start.getFullYear())*12+until.getMonth()-start.getMonth()-(until.getDate()<start.getDate()?1:0);",
+  "          const years=Math.floor(months/12), rest=months%12;",
+  "          const text=!months?'未滿 1 個月':(years?years+' 年':'')+(rest?(years?' ':'')+rest+' 個月':'');",
+  "          tenure.textContent='資歷 '+text+(person?.terminationDate?'（算到離職日）':'');",
+  "        };",
+  "        hire.addEventListener('input',showTenure);showTenure();",
   "        if (person?.terminationDate) el('p','muted small','離職日：'+person.terminationDate,form);",
   "        const actions=el('div','actions',undefined,form);",
   "        const operation=uuid();",
@@ -2756,7 +2809,7 @@ const DEPLOYMENT_HTML = [
   "          const department=values.department==='__new'?values.new_department:values.department;",
   "          const result=await rpc('admin',{...values,kind:creating?'create':'edit',employee:creating?values.employee:person.id,",
   "            department,department_name:values.department==='__new'?values.department_name:'',operation});",
-  "          await load(data.view);report(result.message);",
+  "          await load(data.view,data.auditPeriod);report(result.message);",
   "        },actions);",
   "        button(actions,'取消',()=>editorBox.replaceChildren(),'ghost');",
   "        form.scrollIntoView({behavior:'smooth',block:'start'});",
@@ -2845,16 +2898,38 @@ const DEPLOYMENT_HTML = [
   "        if (values.kind==='unbind'&&!confirm('確認解除 '+name(values.employee)+' 的 LINE 綁定？')) {report('已取消。');return;}",
   "        if (values.kind==='lineTest') {await testLine(values.employee);return;}",
   "        const result=await rpc('admin',{...values,enabled:values.enabled==='on',operation:uuid()});",
-  "        if (result.code) {report('一次性綁定碼：'+result.code+'（24 小時內有效）');return;}",
-  "        await load(data.view);report(result.message);",
+  "        if (result.code) {await load(data.view,data.auditPeriod);report('一次性綁定碼：'+result.code+'（24 小時內有效）\\n員工用 LINE 登入後，輸入這組碼即可完成綁定。');return;}",
+  "        await load(data.view,data.auditPeriod);report(result.message);",
   "      },actions);",
   "",
-  "      const audit=el('section','card',undefined,page);node('h2','最近的帳號操作紀錄',audit);",
-  "      if (!data.audit.length) el('p','muted',' 尚無紀錄。',audit);",
+  "      const audit=el('section','card',undefined,page);",
+  "      const auditHead=el('div','card-head',undefined,audit);auditHead.style.flexWrap='wrap';node('h2','最近的帳號操作紀錄',auditHead);",
+  "      // 篩選：西元年＋月。年選「最近紀錄」時顯示最近 50 筆；月選「全年」時顯示整年",
+  "      const [pickYear='',pickMonth='']=(data.auditPeriod||'').split('-');",
+  "      const periodBox=el('div','actions',undefined,auditHead);periodBox.style.margin='0';",
+  "      const yearSel=field(periodBox,'','auditYear',{value:pickYear,options:[['','最近紀錄'],...data.auditYears.map(y=>[y,y+' 年'])]});",
+  "      const monthSel=field(periodBox,'','auditMonth',{value:pickMonth,options:[['','全年'],...Array.from({length:12},(_,i)=>[pad(i+1),(i+1)+' 月'])]});",
+  "      for (const [sel,label] of [[yearSel,'西元年'],[monthSel,'月份']]) {sel.parentElement.style.margin='0';sel.style.marginTop='0';sel.setAttribute('aria-label','篩選'+label);}",
+  "      monthSel.disabled=!pickYear;",
+  "      const reloadPeriod=()=>load(data.view,yearSel.value?yearSel.value+(monthSel.value?'-'+monthSel.value:''):'',true);",
+  "      yearSel.addEventListener('change',()=>{if (!yearSel.value) monthSel.value='';reloadPeriod();});",
+  "      monthSel.addEventListener('change',reloadPeriod);",
+  "      el('p','muted small',data.auditPeriod?(pickYear+' 年'+(pickMonth?' '+Number(pickMonth)+' 月':'全年')+'，共 '+data.auditTotal+' 筆'+(data.auditTotal>data.audit.length?'（顯示最新 '+data.audit.length+' 筆）':'')):'顯示最近 '+data.audit.length+' 筆，可依西元年與月份篩選。',audit);",
+  "      if (!data.audit.length) el('p','muted',data.auditPeriod?'這段期間沒有紀錄。':' 尚無紀錄。',audit);",
   "      const log=el('ol','timeline',undefined,audit);",
   "      for (const row of data.audit) {",
   "        const item=node('li',undefined,log);node('b',AUDIT_NAMES[row.action]||row.action,item);",
   "        el('span','muted',' ・ '+name(row.actor)+' → '+name(row.target)+' ・ '+when(row.at),item);",
+  "        // 一次性綁定碼：仍有效時顯示碼與期限，失效後只顯示狀態",
+  "        const bind=row.binding;",
+  "        if (bind?.code) {",
+  "          const box=el('div','',undefined,item);box.style.marginTop='.2rem';",
+  "          el('span','mono',bind.code,box).style.cssText='font-size:.95rem;font-weight:700;color:var(--ink);letter-spacing:.08em;margin-right:.5rem';",
+  "          badge(box,'有效至 '+when(bind.expires),'info');",
+  "        } else if (bind?.state) {",
+  "          const label={used:'已使用',replaced:'已被新碼取代',revoked:'已作廢',expired:'已過期'}[bind.state];",
+  "          if (label) {const box=el('div','',undefined,item);box.style.marginTop='.2rem';badge(box,label,'gray');}",
+  "        }",
   "      }",
   "    }",
   "",
@@ -2870,10 +2945,9 @@ const DEPLOYMENT_HTML = [
   "      const form=el('form','card auth',undefined,page);",
   "      icon('user',el('div','a-icon',undefined,form));",
   "      node('h1','首次綁定',form);",
-  "      el('p','muted lead','第一次使用請輸入員工資料，完成後就不用再填。',form);",
-  "      field(form,'員工編號','employee',{required:true,placeholder:'例如：E103'});",
-  "      field(form,'分機','extension',{required:true});",
-  "      field(form,'個人一次性綁定碼','code',{required:true,hint:'由管理部提供，24 小時內有效'});",
+  "      el('p','muted lead','第一次使用請輸入管理部提供的綁定碼，完成後就不用再填。',form);",
+  "      const code=field(form,'個人一次性綁定碼','code',{required:true,hint:'由管理部提供，24 小時內有效'});",
+  "      code.autocomplete='one-time-code';code.autocapitalize='characters';code.spellcheck=false;",
   "      const actions=el('div','actions',undefined,form);",
   "      const go=submit(form,'綁定 LINE',async values=>{token=(await rpc('bind',values)).token;await load(initial.view);report('綁定成功，選單卡片將傳到同一個聊天室。');},actions);",
   "      go.style.width='100%';",
