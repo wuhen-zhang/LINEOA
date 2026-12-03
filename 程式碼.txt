@@ -653,8 +653,66 @@ function card_(db, e) {
 function queueCard_(db, e, operation) {
   if (e.line_user_id && active_(e)) queue_(db,e,'role_card',operation,null);
 }
+const EMPLOYMENT_STATUS = ['在職','離職'];
+const ACCESS_ROLES = ['employee','manager','management_staff','admin'];
+// 離職的後續處理：處理中的工單退回待處理、作廢綁定碼、解除 LINE 綁定
+function offboard_(db, actor, employee, operation, now) {
+  db.rows('Tickets').filter(ticket=>ticket.assignee_employee_id===employee.employee_id && ticket.status==='處理中').forEach(ticket=>{
+    db.change('Tickets',ticket,{assignee_employee_id:'',status:'待處理',status_entered_at:now,updated_at:now});
+    history_(db,actor,ticket,operation,'assignee_deactivated','處理中',{employee:employee.employee_id});
+  });
+  const code = db.rows('BindingCodes').find(row=>row.employee_id===employee.employee_id);
+  if (code) db.change('BindingCodes',code,{digest:'',used_at:now});
+  db.change('Employees',employee,{line_user_id:'',line_bound_at:'',updated_at:now});
+}
+// 新增或編輯員工基本資料（含系統角色與在職／離職）
+function employeeSave_(db, actor, input) {
+  const now = iso_(), operation = op_(input.operation);
+  if (db.rows('AuditLog').some(row => row.operation_id === operation)) return {message:'已儲存。'};
+  const people = db.rows('Employees'), creating = input.kind === 'create';
+  const id = text_(input.employee,20).toUpperCase();
+  const employee = creating ? null : people.find(row => row.employee_id === id);
+  if (creating) {
+    need_(/^[A-Z0-9_-]{2,20}$/.test(id),'員工編號只能用英文字母、數字，2 到 20 個字。');
+    need_(!people.some(row => row.employee_id === id),'員工編號 '+id+' 已存在。');
+  } else need_(employee,'員工資料不存在。');
+  const name = text_(input.name,50), company = text_(input.company,8), department = text_(input.department,30).toUpperCase();
+  const access = text_(input.role,30), status = text_(input.status,10);
+  need_(name,'請填寫姓名。');
+  need_(['SM','SD','SH'].includes(company),'請選擇子公司。');
+  need_(/^[A-Z0-9_-]{1,30}$/.test(department),'部門代碼只能用英文字母與數字。');
+  need_(ACCESS_ROLES.includes(access),'請選擇系統角色。');
+  need_(EMPLOYMENT_STATUS.includes(status),'請選擇在職或離職。');
+  const departmentName = text_(input.department_name,50) || people.find(row => row.department_id === department)?.department_name || '';
+  need_(departmentName,'新部門請填寫部門名稱。');
+  const hire = text_(input.hire_date,10), email = text_(input.email,120);
+  need_(!hire || dateValue_(hire),'到職日格式不正確。');
+  need_(!email || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email),'Email 格式不正確。');
+  const profile = {name,company_code:company,department_id:department,department_name:departmentName,job_title:text_(input.job_title,50),
+    access_role:access,extension:text_(input.extension,20),mobile:text_(input.mobile,30),email,hire_date:hire,updated_at:now};
+  if (creating) {
+    db.add('Employees',{employee_id:id,...profile,employment_status:status,termination_date:status==='離職'?day_():'',
+      mailing_address:'',line_user_id:'',line_bound_at:''});
+    audit_(db,actor.employee_id,operation,'employee_created','employee',id,{}, {name,department,role:access,status});
+    return {message:'已新增 '+id+' '+name+(status==='在職'?'。要使用 LINE 時，請在「帳號操作」發一次性綁定碼。':'。')};
+  }
+  const before = {name:employee.name,role:role_(employee),department:employee.department_id,status:active_(employee)?'在職':'離職'};
+  if (employee.employee_id === actor.employee_id) need_(access === before.role && status === '在職','無法變更自己的系統角色或在職狀態。');
+  if (before.role === 'admin' && before.status === '在職' && (access !== 'admin' || status === '離職')) {
+    need_(people.filter(e => active_(e) && role_(e) === 'admin').length > 1,'至少須保留一位在職管理員。');
+  }
+  const leaving = before.status === '在職' && status === '離職', returning = before.status === '離職' && status === '在職';
+  db.change('Employees',employee,{...profile,employment_status:status,
+    termination_date:leaving?day_():returning?'':employee.termination_date || ''});
+  if (leaving) offboard_(db,actor,employee,operation,now);
+  else if (access !== before.role || department !== before.department) queueCard_(db,employee,operation);
+  audit_(db,actor.employee_id,operation,'employee_updated','employee',employee.employee_id,before,{name,role:access,department,status});
+  return {message:'已更新 '+employee.employee_id+' '+name+
+    (leaving?'，已設為離職並解除 LINE 綁定。':returning?'，已恢復在職；要使用 LINE 時請重新發綁定碼。':'。')};
+}
 function admin_(db, actor, input) {
   need_(role_(actor) === 'admin');
+  if (input.kind === 'create' || input.kind === 'edit') return employeeSave_(db,actor,input);
   const employee = db.rows('Employees').find(row => row.employee_id === input.employee);
   need_(employee,'員工資料不存在。');
   const now = iso_(), operation = op_(input.operation);
@@ -690,15 +748,13 @@ function admin_(db, actor, input) {
     if (input.kind === 'deactivate') {
       need_(actor.employee_id !== employee.employee_id,'無法停用自己的管理員帳號。');
       if (before.role === 'admin') need_(db.rows('Employees').filter(e=>active_(e)&&role_(e)==='admin').length > 1,'至少須保留一位管理員。');
-      db.change('Employees',employee,{employment_status:'停用',termination_date:day_()});
-      db.rows('Tickets').filter(ticket=>ticket.assignee_employee_id===employee.employee_id && ticket.status==='處理中').forEach(ticket=>{
-        db.change('Tickets',ticket,{assignee_employee_id:'',status:'待處理',status_entered_at:now,updated_at:now});
-        history_(db,actor,ticket,operation,'assignee_deactivated','處理中',{employee:employee.employee_id});
-      });
+      db.change('Employees',employee,{employment_status:'離職',termination_date:day_()});
+      offboard_(db,actor,employee,operation,now);
+    } else {
+      const code = db.rows('BindingCodes').find(row=>row.employee_id===employee.employee_id);
+      if (code) db.change('BindingCodes',code,{digest:'',used_at:now});
+      db.change('Employees',employee,{line_user_id:'',line_bound_at:'',updated_at:now});
     }
-    const code = db.rows('BindingCodes').find(row=>row.employee_id===employee.employee_id);
-    if (code) db.change('BindingCodes',code,{digest:'',used_at:now});
-    db.change('Employees',employee,{line_user_id:'',line_bound_at:'',updated_at:now});
   } else if (input.kind === 'role') {
     need_(employee.employee_id !== actor.employee_id,'無法變更自己的管理員角色。');
     need_(active_(employee),'員工須在職。');
@@ -1457,7 +1513,10 @@ function intakeView_(db) {
 }
 function adminView_(db) {
   const people=db.rows('Employees').map(row=>({id:row.employee_id,name:row.name,department:row.department_id,
-    role:role_(row),active:active_(row),bound:!!row.line_user_id,executive:executive_(db,row)}));
+    role:role_(row),active:active_(row),bound:!!row.line_user_id,executive:executive_(db,row),
+    // 編輯用的基本資料（此畫面只有系統管理員看得到）
+    company:row.company_code,departmentName:row.department_name,title:row.job_title,extension:row.extension,
+    mobile:row.mobile,email:row.email,hireDate:row.hire_date,terminationDate:row.termination_date}));
   return {people,positions:positions_(),departments:[...new Set(people.map(row=>row.department).filter(Boolean))],
     audit:db.rows('AuditLog').filter(row=>row.target_type==='employee').slice(-50).reverse()
       .map(row=>({at:row.occurred_at,actor:row.actor_employee_id,target:row.target_id,action:row.action,before:row.before_json,after:row.after_json}))};
@@ -1631,7 +1690,7 @@ const DEPLOYMENT_HTML = [
   "    button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:3px solid #f0a020;outline-offset:2px}",
   "    .actions{display:flex;flex-wrap:wrap;gap:.55rem;margin-top:.9rem;align-items:center}",
   "    label.field{display:block;margin:0 0 .85rem;font-size:.9rem;font-weight:600;color:#33495c}",
-  "    label.field:has(:required) .label-text::after{content:\" *\";color:var(--danger)}",
+  "    .field:has(:required) .label-text::after{content:\" *\";color:var(--danger)}",
   "    .hint{display:block;font-weight:400;color:var(--muted);font-size:.82rem;margin-top:.25rem}",
   "    input:not([type=checkbox]):not([type=file]),textarea,select{display:block;width:100%;margin-top:.3rem;padding:.62rem .75rem;font:inherit;font-weight:400;",
   "      border:1px solid #cdd8e2;border-radius:10px;color:var(--ink);background:#fbfcfe;transition:border-color .15s,box-shadow .15s}",
@@ -2498,44 +2557,161 @@ const DEPLOYMENT_HTML = [
   "",
   "    /* ---------- 員工與權限 ---------- */",
   "    const ROLE_NAMES={employee:'一般員工',manager:'主管',management_staff:'管理部專員',admin:'管理員'};",
-  "    const AUDIT_NAMES={binding_code_issued:'發一次性綁定碼',line_bound:'完成 LINE 綁定',assignment_changed:'調整職務或權限',unbind:'解除綁定',deactivate:'離職停用',role:'變更角色／部門'};",
+  "    const AUDIT_NAMES={binding_code_issued:'發一次性綁定碼',line_bound:'完成 LINE 綁定',assignment_changed:'調整職務或權限',unbind:'解除綁定',",
+  "      deactivate:'離職停用',role:'變更角色／部門',employee_created:'新增員工',employee_updated:'編輯員工資料'};",
+  "    const COMPANIES=[['SM','SM 森川管理顧問'],['SD','SD 森川數位'],['SH','SH 森川人力']];",
   "    function admin(data) {",
+  "      const name=id=>data.people.find(p=>p.id===id)?.name||id;",
+  "",
+  "      /* 員工名冊：篩選在職／離職，新增與編輯 */",
+  "      const roster=el('section','card',undefined,page);",
+  "      const head=el('div','card-head',undefined,roster);node('h2','員工名冊',head);",
+  "      const tools=el('div','actions',undefined,head);tools.style.margin='0';",
+  "      const filter=field(tools,'','filter',{options:[['在職','只看在職'],['離職','只看離職'],['全部','全部']]});",
+  "      filter.parentElement.style.margin='0';filter.setAttribute('aria-label','在職狀態篩選');",
+  "      button(tools,'＋ 新增員工',()=>openEditor(null),'secondary');",
+  "      const list=node('div',undefined,roster);",
+  "      const editorBox=node('div',undefined,page);",
+  "      function drawList() {",
+  "        list.replaceChildren();",
+  "        const rows=data.people.filter(p=>filter.value==='全部'||(filter.value==='在職')===p.active);",
+  "        if (!rows.length) {el('p','muted',filter.value==='離職'?'沒有離職的員工。':'沒有符合的員工。',list);return;}",
+  "        for (const p of rows) {",
+  "          const row=el('div','card-head',undefined,list);row.style.cssText='padding:.6rem 0;border-top:1px solid var(--line);margin:0';",
+  "          const info=node('div',undefined,row);",
+  "          node('b',p.id+'　'+p.name,info);",
+  "          const chips=el('div','meta',undefined,info);chips.style.margin='.25rem 0 0';",
+  "          el('span','',dept(p.department)+(p.title?'・'+p.title:''),chips);",
+  "          badge(chips,ROLE_NAMES[p.role]||p.role,'violet');",
+  "          badge(chips,p.active?'在職':'離職',p.active?'ok':'gray');",
+  "          if (p.active) badge(chips,p.bound?'已綁定 LINE':'未綁定 LINE',p.bound?'info':'warn');",
+  "          button(row,'編輯',()=>openEditor(p),'ghost');",
+  "        }",
+  "      }",
+  "      filter.addEventListener('change',drawList);drawList();",
+  "",
+  "      function openEditor(person) {",
+  "        editorBox.replaceChildren();",
+  "        const creating=!person;",
+  "        const form=el('form','card',undefined,editorBox);",
+  "        node('h2',creating?'新增員工':'編輯員工：'+person.id+' '+person.name,form);",
+  "        const grid=el('div','form-grid',undefined,form);",
+  "        const req=(label,key,opts={})=>field(grid,label,key,{...opts,required:true});",
+  "        if (creating) idField(grid,data.people);",
+  "        req('姓名','name',{value:person?.name});",
+  "        req('子公司','company',{options:[['','請選擇'],...COMPANIES],value:person?.company||''});",
+  "        const depts=[...new Map(data.people.filter(p=>p.department).map(p=>[p.department,p.departmentName||p.department]))];",
+  "        const dep=req('部門','department',{options:[['','請選擇'],...depts.map(([code,label])=>[code,label+'（'+code+'）']),['__new','＋ 新增部門…']],",
+  "          value:person?.department||''});",
+  "        const newCode=field(grid,'新部門代碼','new_department',{placeholder:'英文或數字，例如：IT'}), newName=field(grid,'新部門名稱','department_name',{placeholder:'例如：資訊部'});",
+  "        const syncDept=()=>{const isNew=dep.value==='__new';for (const input of [newCode,newName]) {input.parentElement.style.display=isNew?'':'none';input.required=isNew;}};",
+  "        dep.addEventListener('change',syncDept);syncDept();",
+  "        field(grid,'職稱','job_title',{value:person?.title||'',placeholder:'例如：客服專員'});",
+  "        req('系統角色','role',{options:Object.entries(ROLE_NAMES),value:person?.role||'employee'});",
+  "        req('在職狀態','status',{options:[['在職','在職'],['離職','離職']],value:creating||person.active?'在職':'離職',",
+  "          hint:creating?'':'改成離職會解除 LINE 綁定，處理中的工單退回待處理。'});",
+  "        field(grid,'分機','extension',{value:person?.extension||'',hint:'首次綁定 LINE 時需要輸入'});",
+  "        field(grid,'手機','mobile',{value:person?.mobile||''});",
+  "        field(grid,'Email','email',{type:'email',value:person?.email||''});",
+  "        field(grid,'到職日','hire_date',{type:'date',value:person?.hireDate||''});",
+  "        if (person?.terminationDate) el('p','muted small','離職日：'+person.terminationDate,form);",
+  "        const actions=el('div','actions',undefined,form);",
+  "        const operation=uuid();",
+  "        submit(form,creating?'新增':'儲存',async values=>{",
+  "          if (!creating&&person.active&&values.status==='離職'&&!confirm('確認將 '+person.name+' 設為離職？會解除 LINE 綁定。')) {report('已取消。');return;}",
+  "          const department=values.department==='__new'?values.new_department:values.department;",
+  "          const result=await rpc('admin',{...values,kind:creating?'create':'edit',employee:creating?values.employee:person.id,",
+  "            department,department_name:values.department==='__new'?values.department_name:'',operation});",
+  "          await load(data.view);report(result.message);",
+  "        },actions);",
+  "        button(actions,'取消',()=>editorBox.replaceChildren(),'ghost');",
+  "        form.scrollIntoView({behavior:'smooth',block:'start'});",
+  "      }",
+  "",
+  "      /* 員工編號：即時檢查重複，並可自動帶出下一個編號（依字首，例如 E003 → E004） */",
+  "      function nextId(people,prefix) {",
+  "        prefix=(prefix||'E').toUpperCase();",
+  "        let max=0,width=3;",
+  "        for (const p of people) {",
+  "          const m=/^([A-Z_-]*)(\\d+)$/.exec(p.id);",
+  "          if (!m||m[1]!==prefix) continue;",
+  "          max=Math.max(max,Number(m[2]));width=Math.max(width,m[2].length);",
+  "        }",
+  "        const taken=new Set(people.map(p=>p.id));",
+  "        let id;",
+  "        do id=prefix+String(++max).padStart(width,'0'); while (taken.has(id));",
+  "        return id;",
+  "      }",
+  "      function idField(grid,people) {",
+  "        const prefixes=[...new Set(people.map(p=>/^[A-Z_-]*/.exec(p.id)[0]).filter(Boolean))].sort();",
+  "        const wrap=el('div','field wide',undefined,grid);",
+  "        el('span','label-text','員工編號',wrap);",
+  "        const row=el('div','actions',undefined,wrap);row.style.margin='0';row.style.flexWrap='nowrap';",
+  "        const prefix=node('select',undefined,row);prefix.setAttribute('aria-label','編號字首');prefix.style.width='auto';",
+  "        for (const p of prefixes.length?prefixes:['E']) {const o=node('option',p+' 開頭',prefix);o.value=p;}",
+  "        if (prefixes.includes('E')) prefix.value='E';",
+  "        const input=node('input',undefined,row);input.name='employee';input.required=true;input.maxLength=20;",
+  "        input.autocomplete='off';input.style.flex='1';",
+  "        button(row,'下一個編號',()=>{input.value=nextId(people,prefix.value);check();},'secondary');",
+  "        const hint=el('span','hint','',wrap);",
+  "        function check() {",
+  "          const id=input.value.trim().toUpperCase();",
+  "          if (input.value!==id) input.value=id;",
+  "          const owner=people.find(p=>p.id===id);",
+  "          let message='',bad=false;",
+  "          if (!id) message='可按「下一個編號」自動帶出。';",
+  "          else if (!/^[A-Z0-9_-]{2,20}$/.test(id)) {message='只能用英文字母、數字，2 到 20 個字。';bad=true;}",
+  "          else if (owner) {message='✗ 已被使用：'+owner.id+' '+owner.name+(owner.active?'':'（離職）')+'，建議改用 '+nextId(people,/^[A-Z_-]*/.exec(id)[0]||prefix.value);bad=true;}",
+  "          else message='✓ 可以使用';",
+  "          hint.textContent=message;hint.style.color=bad?'var(--danger)':id?'var(--ok)':'';",
+  "          input.setCustomValidity(bad?message:'');",
+  "        }",
+  "        input.addEventListener('input',check);",
+  "        prefix.addEventListener('change',()=>{input.value=nextId(people,prefix.value);check();});",
+  "        input.value=nextId(people,prefix.value);check();",
+  "      }",
+  "",
+  "      /* 帳號操作：綁定碼、老闆摘要、公文職務、解除綁定 */",
   "      const form=el('form','card',undefined,page);",
-  "      node('h2','調整員工帳號',form);",
+  "      node('h2','帳號操作',form);",
   "      const grid=el('div','form-grid',undefined,form);",
-  "      const employee=field(grid,'員工','employee',{wide:true,options:data.people.map(row=>[row.id,row.id+'　'+row.name+'（'+dept(row.department)+'）'])});",
+  "      const employee=field(grid,'員工','employee',{wide:true,options:data.people.filter(p=>p.active).map(row=>[row.id,row.id+'　'+row.name+'（'+dept(row.department)+'）'])});",
   "      const current=el('div','chips wide',undefined,grid);current.style.marginTop='-.4rem';",
-  "      field(grid,'管理操作','kind',{wide:true,options:[['code','發一次性綁定碼'],['role','變更角色／部門'],['executive','調整老闆摘要權限'],",
-  "        ['assignment','調整公文職務'],['unbind','解除綁定'],['deactivate','離職停用']]});",
-  "      const role=field(grid,'系統角色','role',{options:Object.entries(ROLE_NAMES)});",
-  "      const department=field(grid,'部門','department',{options:data.departments.map(code=>[code,dept(code)])});",
-  "      field(grid,'公文職務','position',{options:data.positions});",
-  "      field(grid,'公文職務子公司','company',{options:[['*','全部子公司'],['SM','SM 森川管理顧問'],['SD','SD 森川數位'],['SH','SH 森川人力']]});",
-  "      field(grid,'授權（取消勾選代表撤銷）','enabled',{type:'checkbox',wide:true});",
+  "      const kind=field(grid,'管理操作','kind',{wide:true,options:[['code','發一次性綁定碼'],['executive','調整老闆摘要權限'],",
+  "        ['assignment','調整公文職務'],['unbind','解除綁定']]});",
+  "      const position=field(grid,'公文職務','position',{options:data.positions});",
+  "      const company=field(grid,'公文職務子公司','company',{options:[['*','全部子公司'],...COMPANIES]});",
+  "      const enabled=field(grid,'授權（取消勾選代表撤銷）','enabled',{type:'checkbox',wide:true});",
   "      function select() {",
   "        const row=data.people.find(person=>person.id===employee.value);",
-  "        if (!row) return;",
   "        current.replaceChildren();",
-  "        badge(current,row.active?'在職':'停用',row.active?'ok':'gray');",
+  "        if (!row) return;",
   "        badge(current,row.bound?'已綁定 LINE':'未綁定 LINE',row.bound?'info':'warn');",
   "        badge(current,ROLE_NAMES[row.role]||row.role,'violet');",
   "        if (row.executive) badge(current,'有公司摘要權限','info');",
-  "        role.value=row.role||'employee';department.value=row.department;",
+  "      }",
+  "      // 只顯示這個操作用得到的欄位",
+  "      function syncKind() {",
+  "        const k=kind.value;",
+  "        position.parentElement.style.display=k==='assignment'?'':'none';",
+  "        company.parentElement.style.display=k==='assignment'?'':'none';",
+  "        enabled.parentElement.style.display=['assignment','executive'].includes(k)?'':'none';",
   "      }",
   "      employee.addEventListener('change',select);select();",
+  "      kind.addEventListener('change',syncKind);syncKind();",
   "      const actions=el('div','actions',undefined,form);",
   "      submit(form,'執行',async values=>{",
-  "        if (['unbind','deactivate'].includes(values.kind)&&!confirm('確認對 '+values.employee+' 執行此操作？')) {report('已取消。');return;}",
+  "        if (values.kind==='unbind'&&!confirm('確認解除 '+name(values.employee)+' 的 LINE 綁定？')) {report('已取消。');return;}",
   "        const result=await rpc('admin',{...values,enabled:values.enabled==='on',operation:uuid()});",
   "        if (result.code) {report('一次性綁定碼：'+result.code+'（24 小時內有效）');return;}",
   "        await load(data.view);report(result.message);",
   "      },actions);",
+  "",
   "      const audit=el('section','card',undefined,page);node('h2','最近的帳號操作紀錄',audit);",
   "      if (!data.audit.length) el('p','muted',' 尚無紀錄。',audit);",
-  "      const list=el('ol','timeline',undefined,audit);",
-  "      const name=id=>data.people.find(p=>p.id===id)?.name||id;",
+  "      const log=el('ol','timeline',undefined,audit);",
   "      for (const row of data.audit) {",
-  "        const item=node('li',undefined,list);node('b',AUDIT_NAMES[row.action]||row.action,item);",
+  "        const item=node('li',undefined,log);node('b',AUDIT_NAMES[row.action]||row.action,item);",
   "        el('span','muted',' ・ '+name(row.actor)+' → '+name(row.target)+' ・ '+when(row.at),item);",
   "      }",
   "    }",
