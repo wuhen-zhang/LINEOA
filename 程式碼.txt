@@ -76,7 +76,7 @@ function scanDoc_() {
   else props.deleteProperty('DOC_FOLDER_CURSOR');
 }
 function confirmDoc_(db,e,input) {
-  need_(office_(e));
+  need_(can_(db,e,'intake'));
   const operation=op_(input.operation), now=iso_(), date=day_();
   if (db.rows('AuditLog').some(row=>row.operation_id===operation&&row.actor_employee_id===e.employee_id)) return {message:'已儲存。'};
   const docs=db.rows('Documents'), doc=docs.find(row=>row.document_id===input.document);
@@ -108,7 +108,7 @@ function confirmDoc_(db,e,input) {
   return {message:'已發送 '+number};
 }
 function hasDoc_(db,e,doc) {
-  return office_(e)||(index_(db.rows('CirculationRecipients'),'document_id').get(doc.document_id)||[]).some(row=>
+  return can_(db,e,'intake')||(index_(db.rows('CirculationRecipients'),'document_id').get(doc.document_id)||[]).some(row=>
     row.employee_id===e.employee_id&&
     (row.status==='read'||(row.status==='pending'&&docHolder_(db,row.role_code,doc.recipient_company_code)?.employee_id===e.employee_id)));
 }
@@ -279,7 +279,7 @@ function photo_(db,e,input) {
 const HANDBOOK_FILE_MAX = 5000000;
 
 function canPublishHandbook_(db, employee) {
-  return active_(employee) && (role_(employee)==='manager'||office_(employee)||executive_(db,employee));
+  return can_(db,employee,'handbook_publish');
 }
 function handbookVersion_(value) {
   const input=String(value??'').trim();
@@ -685,16 +685,11 @@ function retireCodeAudit_(db, employeeId, status) {
     db.change('AuditLog',row,{after_json:json_({...after,status})});
   }
 }
-// 選單 = 各身分可用畫面的聯集，再用 visible_ 過濾，確保選單不會出現進不去的畫面，
-// 也不會讓同時具備多種身分（例如主管同時是高階主管）的人少掉入口。
+// LINE 選單卡片：依「系統角色權限」列出這位員工能用的畫面（visible_ 過濾，選單不會出現進不去的畫面）。
+// 報修、備品、手冊在 LINE 圖文選單上已有入口，卡片只放角色專屬功能＋我的工單、待閱公文、我的服務
+const CARD_ORDER = ['office','intake','admin','overview','stats','overdue','progress','monthly','department','approvals','contracts','assets','tickets','documents','home'];
 function chooseCard_(db, e) {
-  const views = [], add = (...list) => list.forEach(view => views.includes(view) || views.push(view));
-  if (role_(e) === 'admin') add('office','intake','home','admin');
-  if (executive_(db,e)) add('overview','stats','overdue','progress','monthly','home');
-  if (office_(e)) add('office','intake','home');
-  if (role_(e) === 'manager') add('department','contracts','approvals','assets','tickets','documents');
-  if (!views.length) add('assets','tickets','documents','handbook');
-  return views.filter(view => visible_(db,e,view));
+  return CARD_ORDER.filter(view => visible_(db,e,view));
 }
 function card_(db, e) {
   return {type:'flex', altText:'森川內勤服務選單',contents:{type:'bubble',header:{type:'box',layout:'vertical',
@@ -770,6 +765,7 @@ function employeeSave_(db, actor, input) {
 }
 function admin_(db, actor, input) {
   need_(role_(actor) === 'admin');
+  if (input.kind === 'permissions') return savePermissions_(db,actor,input);
   if (input.kind === 'create' || input.kind === 'edit') return employeeSave_(db,actor,input);
   const employee = db.rows('Employees').find(row => row.employee_id === input.employee);
   need_(employee,'員工資料不存在。');
@@ -866,6 +862,94 @@ function lineTest_(claim, input) {
   return result;
 }
 
+// Permissions.gs
+// 系統角色權限：管理員在「員工與權限管理」設定 4 個系統角色各自能使用的功能，
+// 員工設定好系統角色後自動套用（畫面、選單、後端操作都依這份設定檢查）。
+// 設定存在指令碼屬性 ROLE_PERMISSIONS（JSON：{角色: [功能代碼…]}）；沒設定過時用 DEFAULT_PERMISSIONS（= 原本寫死的規則）。
+//
+// 不在設定範圍內（固定）：
+//   我的服務、我的工單、待閱公文 → 所有人都可用（公文依職務傳閱，不能關掉）
+//   員工與權限管理 → 只有管理員（避免把自己鎖在外面或讓其他角色提權）
+//   個人的「老闆摘要權限」（高階主管）→ 另外加開 EXECUTIVE_FEATURES，不受角色設定影響
+const PERMISSION_FEATURES = [
+  // [功能代碼, 名稱, 分組, 說明]
+  ['handbook', '內勤手冊', '一般功能', '查詢手冊、把問題轉給管理部'],
+  ['repair', '設備報修', '一般功能', '含照片輔助填寫'],
+  ['supplies', '備品領用', '一般功能', ''],
+  ['assets', '資產／電信', '一般功能', '固定資產異動、電信線路申請'],
+  ['department', '部門工單', '主管功能', '本部門所有工單（員工須有部門）'],
+  ['approvals', '待核准清單', '主管功能', '本部門待主管核准的申請（員工須有部門）'],
+  ['contracts', '合約資訊', '主管功能', '管理部角色看全部；其他角色只看本部門'],
+  ['handbook_publish', '手冊版本管理', '管理部功能', '上傳 Word 發布新版、切換使用版本'],
+  ['office', '工單處理', '管理部功能', '指派、記錄核准、結案；會收到工單超時提醒與內勤日報'],
+  ['intake', '公文管理', '管理部功能', '確認收文、發送傳閱、下載所有公文；會收到公文逾期通知'],
+  ['overview', '營運總覽', '老闆摘要', ''],
+  ['stats', '各部門工單統計', '老闆摘要', ''],
+  ['overdue', '逾期摘要', '老闆摘要', ''],
+  ['progress', '公文傳閱進度', '老闆摘要', ''],
+  ['monthly', '月報摘要', '老闆摘要', ''],
+];
+const PERMISSION_ROLES = [['employee', '一般員工'], ['manager', '主管'], ['management_staff', '管理部專員'], ['admin', '管理員']];
+const DEFAULT_PERMISSIONS = {
+  employee: ['handbook', 'repair', 'supplies'],
+  manager: ['handbook', 'repair', 'supplies', 'assets', 'department', 'approvals', 'contracts', 'handbook_publish'],
+  management_staff: ['handbook', 'repair', 'supplies', 'assets', 'contracts', 'handbook_publish', 'office', 'intake'],
+  admin: ['handbook', 'repair', 'supplies', 'assets', 'contracts', 'handbook_publish', 'office', 'intake'],
+};
+const EXECUTIVE_FEATURES = ['assets', 'handbook_publish', 'overview', 'stats', 'overdue', 'progress', 'monthly'];
+
+let permissionCache_ = null;  // 同一次執行內只解析一次設定；儲存時清掉
+function rolePermissions_() {
+  if (permissionCache_) return permissionCache_;
+  const saved = safeJSON_(optional_('ROLE_PERMISSIONS'), null);
+  const known = new Set(PERMISSION_FEATURES.map(([key]) => key));
+  permissionCache_ = Object.fromEntries(PERMISSION_ROLES.map(([role]) => [role,
+    (Array.isArray(saved?.[role]) ? saved[role] : DEFAULT_PERMISSIONS[role]).filter(key => known.has(key))]));
+  return permissionCache_;
+}
+// 這位員工能不能使用某個功能：在職，且（系統角色有開這個功能，或是高階主管的加開功能）
+function can_(db, e, feature) {
+  if (!active_(e)) return false;
+  if ((rolePermissions_()[role_(e)] || []).includes(feature)) return true;
+  return EXECUTIVE_FEATURES.includes(feature) && executive_(db, e);
+}
+function permissionsView_() {
+  return {features:PERMISSION_FEATURES, roles:PERMISSION_ROLES, current:rolePermissions_(), defaults:DEFAULT_PERMISSIONS,
+    executive:EXECUTIVE_FEATURES, custom:!!optional_('ROLE_PERMISSIONS')};
+}
+// 儲存角色權限（只有管理員）。input.permissions = {角色: [功能代碼…]}；input.reset = true 時還原預設值
+function savePermissions_(db, actor, input) {
+  need_(role_(actor) === 'admin');
+  const operation = op_(input.operation);
+  if (db.rows('AuditLog').some(row => row.operation_id === operation)) return {message:'已儲存。'};
+  const known = new Set(PERMISSION_FEATURES.map(([key]) => key));
+  const before = rolePermissions_();
+  // 一次只調整一個角色（input.role + input.features）；還原預設時可指定角色，或不指定（全部還原）
+  const role = input.role ? text_(input.role, 30) : '';
+  need_(!role || PERMISSION_ROLES.some(([key]) => key === role), '請選擇系統角色。');
+  const label = role ? PERMISSION_ROLES.find(([key]) => key === role)[1] : '';
+  let next;
+  if (input.reset) next = role ? {...before, [role]:DEFAULT_PERMISSIONS[role]} : DEFAULT_PERMISSIONS;
+  else {
+    need_(role, '請選擇系統角色。');
+    const list = input.features;
+    need_(Array.isArray(list) && list.every(key => known.has(key)), '權限設定格式不正確。');
+    next = {...before, [role]:PERMISSION_FEATURES.map(([key]) => key).filter(key => list.includes(key))};
+  }
+  const isDefault = PERMISSION_ROLES.every(([key]) => json_(next[key]) === json_(DEFAULT_PERMISSIONS[key]));
+  // 全部角色都和預設值相同時，刪掉設定（顯示「目前為預設值」）
+  if (isDefault) PropertiesService.getScriptProperties().deleteProperty('ROLE_PERMISSIONS');
+  else PropertiesService.getScriptProperties().setProperty('ROLE_PERMISSIONS', json_(next));
+  permissionCache_ = null;
+  // LINE 聊天室的選單快取全部清掉，下次傳訊息就會拿到依新權限產生的選單
+  const lines = db.rows('Employees').map(row => row.line_user_id).filter(Boolean).map(line => 'card:' + line);
+  if (lines.length) CacheService.getScriptCache().removeAll(lines);
+  audit_(db, actor.employee_id, operation, input.reset ? 'role_permissions_reset' : 'role_permissions', 'permissions', label || '全部系統角色',
+    role ? {[role]:before[role]} : before, role ? {[role]:next[role]} : next);
+  const count = db.rows('Employees').filter(row => active_(row) && (!role || role_(row) === role)).length;
+  return {message:(input.reset ? '已還原「' : '已儲存「') + (label || '全部系統角色') + '」的權限，' + count + ' 位在職員工已自動套用。'};
+}
+
 // Requests.gs
 const TYPE_LABEL = {equipment_repair:'設備報修',supplies:'備品領用',asset_change:'固定資產異動',telecom:'電信線路'};
 // 設備報修的設備類型：[名稱, 說明]。最後一項是「其他」，員工要自行填寫設備名稱
@@ -916,7 +1000,7 @@ function notifyTicket_(db,ticket) {
   }
 }
 function ticketData_(db,e,ticket,historyRows) {
-  const own=ticket.requester_employee_id===e.employee_id, staff=office_(e);
+  const own=ticket.requester_employee_id===e.employee_id, staff=can_(db,e,'office');
   const data={id:ticket.ticket_id,number:ticket.ticket_no,type:TYPE_LABEL[ticket.request_type] || ticket.request_type,
     status:ticket.status,department:ticket.requester_department_id,created:ticket.created_at,updated:ticket.updated_at || ticket.created_at,
     assignee:ticket.assignee_employee_id,requester:ticket.requester_employee_id,closeNote:ticket.close_note,closed:ticket.closed_at};
@@ -944,7 +1028,8 @@ function saveTicket_(db,e,input) {
   const fields={};
   const field=key=> { fields[key]=text_(input.fields?.[key],key==='issue'?1500:300); need_(fields[key],'請填寫'+FIELD_LABEL[key]+'。'); return fields[key]; };
   const type=input.type;
-  if (['asset_change','telecom'].includes(type)) need_(supervisor_(db,e),'資產異動與電信申請僅限管理部專員以上。');
+  const feature={equipment_repair:'repair',supplies:'supplies',asset_change:'assets',telecom:'assets'}[type];
+  need_(feature&&can_(db,e,feature),feature?'你的系統角色沒有「'+VIEWS[feature]+'」權限，請洽管理部。':'申請類型無效。');
   let status='待處理', dedup='', note='';
   if (type==='equipment_repair') {
     if (input.fields?.support==='it') return {message:'軟體、帳密與網路設定請洽 IT 分機 233。',status:'已轉 IT'};
@@ -1009,7 +1094,7 @@ function editTicket_(db,e,input) {
   const operation=op_(input.operation), now=iso_();
   if (db.rows('AuditLog').some(r=>r.operation_id===operation&&r.actor_employee_id===e.employee_id)) return {message:'已儲存。'};
   const ticket=db.rows('Tickets').find(row=>row.ticket_id===input.ticket);
-  need_(ticket && (ticket.requester_employee_id===e.employee_id || office_(e)));
+  need_(ticket && (ticket.requester_employee_id===e.employee_id || can_(db,e,'office')));
   need_(input.updated===(ticket.updated_at || ticket.created_at),'工單已更新，請重新載入後操作。');
   const previous=ticket.status, note=text_(input.note,1500), updates={updated_at:now};
   if (input.kind==='supplement') {
@@ -1019,10 +1104,10 @@ function editTicket_(db,e,input) {
     need_(note || files.length,'請填寫說明或選擇附件。');
     for (const file of files) db.change('Attachments',file,{ticket_id:ticket.ticket_id,status:'attached'});
   } else {
-    need_(office_(e));
+    need_(can_(db,e,'office'));
     if (input.kind==='assign') {
       need_(['待處理','處理中'].includes(previous),'工單目前不可指派。');
-      need_(db.rows('Employees').some(row=>row.employee_id===input.assignee&&active_(row)&&office_(row)),'請選擇在職承辦人。');
+      need_(db.rows('Employees').some(row=>row.employee_id===input.assignee&&can_(db,row,'office')),'請選擇在職承辦人。');
       Object.assign(updates,{assignee_employee_id:input.assignee,status:'處理中'});
     } else if (input.kind==='approve') {
       need_(previous==='待主管核准','工單目前無須核准。');
@@ -1150,7 +1235,9 @@ function processNotifications_() {
 function doReminders_() {
   locked_(()=>{
     const db=db_(), today=day_(), now=iso_();
-    const staff=db.rows('Employees').filter(e=>active_(e)&&office_(e));
+    // 工單超時提醒與日報 → 有「工單處理」權限的人；公文逾期通知 → 有「公文管理」權限的人
+    const staff=db.rows('Employees').filter(e=>can_(db,e,'office'));
+    const intakeStaff=db.rows('Employees').filter(e=>can_(db,e,'intake'));
     const docs=db.rows('Documents').filter(doc=>doc.circulation_status==='open'), tasks=db.rows('CirculationRecipients');
     const time=Utilities.formatDate(new Date(),ZONE,'HH:mm');
     const business=workday_(db,today)&&time>='09:00'&&time<'18:00';
@@ -1179,7 +1266,7 @@ function doReminders_() {
           const employee=db.rows('Employees').find(e=>e.employee_id===id);
           queue_(db,employee,'document_due',doc.document_id+':'+due,{type:'text',text:'有公文即將到期，請查看待閱清單。\n'+viewURL_('documents')});
         }
-        if (today>=due && docTasks.length) for (const employee of staff) {
+        if (today>=due && docTasks.length) for (const employee of intakeStaff) {
           queue_(db,employee,'document_escalation',doc.document_id+':'+due,{type:'text',text:'有公文已到截止日且仍待閱。\n'+
             doc.document_no+' '+doc.subject+'\n未讀：'+unread.join('、')+'\n'+viewURL_('intake')});
         }
@@ -1539,16 +1626,14 @@ function seedHandbook_() {
 }
 
 // Web.gs
-// 「管理部專員以上」：管理部專員、系統管理員、部門主管、高階主管（executive_summary）
-const supervisor_=(db,e)=>active_(e)&&(role_(e)==='manager'||office_(e)||executive_(db,e));
+// 畫面權限：依「系統角色權限」設定（Permissions.gs 的 can_）。我的服務、我的工單、待閱公文所有人都可用；員工與權限管理只限管理員
+const ALWAYS_VIEWS=['home','tickets','documents'];
 function visible_(db,e,view) {
-  if (view==='assets') return supervisor_(db,e);
-  if (['department','approvals'].includes(view)) return role_(e)==='manager'&&!!e.department_id;
-  if (view==='contracts') return office_(e)||role_(e)==='manager'&&!!e.department_id;
-  if (['overview','stats','overdue','progress','monthly'].includes(view)) return executive_(db,e);
-  if (view==='office'||view==='intake') return office_(e);
+  if (!Object.hasOwn(VIEWS,view)) return false;
+  if (ALWAYS_VIEWS.includes(view)) return true;
   if (view==='admin') return role_(e)==='admin';
-  return Object.hasOwn(VIEWS,view);
+  if (['department','approvals'].includes(view)) return can_(db,e,view)&&!!e.department_id;
+  return can_(db,e,view);
 }
 function summary_(db,view,month) {
   const field=view==='stats'?'requester_department_id':view==='monthly'?'request_type':'status';
@@ -1577,7 +1662,7 @@ function ticketsView_(db,e,view) {
       (view!=='approvals'||row.status==='待主管核准');
   const data={tickets:db.rows('Tickets').filter(scope).reverse().map(row=>ticketData_(db,e,row,db.rows('TicketHistory')))};
   if (view==='office') {
-    data.people=db.rows('Employees').filter(active_).map(row=>({id:row.employee_id,name:row.name,
+    data.people=db.rows('Employees').filter(active_).map(row=>({id:row.employee_id,name:row.name,handler:can_(db,row,'office'),
       role:role_(row),department:row.department_id}));
     const groups=new Map();
     for (const row of db.rows('KnowledgeGaps')) {
@@ -1647,11 +1732,11 @@ function adminView_(db,input={}) {
   const departments=new Map(DEPARTMENTS);
   for (const row of people) if (row.department&&!departments.has(row.department)) departments.set(row.department,row.departmentName||row.department);
   // 帳號操作紀錄篩選：period 為「YYYY」（整年）或「YYYY-MM」（單月），以台北時間判斷；未指定時顯示最近 50 筆
-  const logs=db.rows('AuditLog').filter(row=>row.target_type==='employee'&&row.occurred_at&&!isNaN(Date.parse(row.occurred_at)));
+  const logs=db.rows('AuditLog').filter(row=>['employee','permissions'].includes(row.target_type)&&row.occurred_at&&!isNaN(Date.parse(row.occurred_at)));
   const period=/^\d{4}(-(0[1-9]|1[0-2]))?$/.test(input.month||'')?input.month:'';
   const years=[...new Set([day_().slice(0,4),...logs.map(row=>day_(new Date(row.occurred_at)).slice(0,4))])].sort().reverse();
   const picked=period?logs.filter(row=>day_(new Date(row.occurred_at)).startsWith(period)):logs;
-  return {people,positions:positions_(),departments:[...departments],auditPeriod:period,auditYears:years,auditTotal:picked.length,
+  return {people,positions:positions_(),departments:[...departments],permissions:permissionsView_(),auditPeriod:period,auditYears:years,auditTotal:picked.length,
     audit:picked.slice(period?-300:-50).reverse()
       .map(row=>({at:row.occurred_at,actor:row.actor_employee_id,target:row.target_id,action:row.action,before:row.before_json,after:row.after_json,
         binding:row.action==='binding_code_issued'?bindingCodeState_(db,row):undefined}))};
@@ -1694,8 +1779,9 @@ function desk(token,input) {
   if (['view','search','docChunk','photo'].includes(action)) {
     const db=db_(), e=actor_(db,claim);
     if (action==='view') return viewData_(db,e,input);
-    if (action==='search') return handbook_(db,input);
+    if (action==='search') { need_(visible_(db,e,'handbook')); return handbook_(db,input); }
     if (action==='docChunk') return docChunk_(db,e,input);
+    need_(can_(db,e,'repair'));
     return photo_(db,e,input);
   }
   need_(optional_('ENABLE_WRITES')==='true','系統正在切換，暫停更新。');
@@ -1715,7 +1801,7 @@ function desk(token,input) {
       result={message:'已安排傳送，請稍候查看 LINE；也可直接使用本頁入口。'};
     } else if (action==='submit') result=saveTicket_(db,e,input);
     else if (action==='ticketEdit') result=editTicket_(db,e,input);
-    else if (action==='gap') result=gap_(db,e,input);
+    else if (action==='gap') { need_(visible_(db,e,'handbook')); result=gap_(db,e,input); }
     else if (action==='activateHandbook') result=activateHandbook_(db,e,input);
     else if (['fileStart','fileDiscard'].includes(action)) result=uploadAction_(db,e,input);
     else if (action==='admin') result=admin_(db,e,input);
@@ -2025,6 +2111,15 @@ const DEPLOYMENT_HTML = [
   "    .chapter-no{background:var(--accent-soft);color:var(--accent);border-radius:8px;padding:.1rem .55rem;font-size:.8rem;font-weight:700;white-space:nowrap}",
   "    .body ul{padding-left:1.25rem;margin:.6rem 0} .body li{margin:.25rem 0} .body p{margin:.6rem 0}",
   "    .table-wrap{overflow-x:auto;margin:.7rem 0}",
+  "    /* 系統角色權限：選角色後的功能清單 */",
+  "    .perm-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:.15rem 1rem;margin-top:.3rem}",
+  "    .perm-group{grid-column:1/-1;color:var(--muted);font-size:.82rem;font-weight:600;border-bottom:1px solid var(--line);padding:.55rem 0 .2rem;margin-top:.2rem}",
+  "    label.perm-item{display:flex;align-items:flex-start;gap:.55rem;padding:.4rem .3rem;border-radius:8px;cursor:pointer;font-size:.92rem}",
+  "    label.perm-item:hover{background:var(--brand-soft)}",
+  "    label.perm-item input{width:18px;height:18px;margin-top:.15rem;accent-color:var(--brand);flex:none}",
+  "    label.perm-item span{display:flex;flex-direction:column;line-height:1.4}",
+  "    label.perm-item.fixed{cursor:default;color:var(--muted)} label.perm-item.fixed:hover{background:none}",
+  "    .perm-list .actions{grid-column:1/-1}",
   "    .body table{border-collapse:collapse;width:100%;font-size:.9rem}",
   "    .body th{background:var(--brand-soft);color:var(--brand);text-align:left;font-weight:600}",
   "    .body th,.body td{padding:.5rem .7rem;border-bottom:1px solid var(--line);vertical-align:top}",
@@ -2663,7 +2758,7 @@ const DEPLOYMENT_HTML = [
   "          },actions);",
   "        }",
   "        if (data.view==='office') {",
-  "          const staff=people.filter(p=>['admin','management_staff'].includes(p.role));",
+  "          const staff=people.filter(p=>p.handler);  // 有「工單處理」權限的人才能當承辦人",
   "          const managers=people.filter(p=>p.role==='manager');",
   "          const kinds=[];",
   "          const form=el('form','action-box',undefined,card);",
@@ -2835,7 +2930,76 @@ const DEPLOYMENT_HTML = [
   "    /* ---------- 員工與權限 ---------- */",
   "    const ROLE_NAMES={employee:'一般員工',manager:'主管',management_staff:'管理部專員',admin:'管理員'};",
   "    const AUDIT_NAMES={binding_code_issued:'發一次性綁定碼',line_bound:'完成 LINE 綁定',assignment_changed:'調整職務或權限',unbind:'解除綁定',line_test:'測試 LINE 通知',",
-  "      deactivate:'離職停用',role:'變更角色／部門',employee_created:'新增員工',employee_updated:'編輯員工資料'};",
+  "      deactivate:'離職停用',role:'變更角色／部門',employee_created:'新增員工',employee_updated:'編輯員工資料',",
+  "      role_permissions:'調整系統角色權限',role_permissions_reset:'還原預設角色權限'};",
+  "    /* 系統角色權限：先選 4 個系統角色其中一個，勾選這個角色可用的功能後單獨儲存（只有管理員看得到） */",
+  "    let permissionOpen=false, permissionRole='employee';  // 儲存後重新整理時，維持展開狀態與選中的角色",
+  "    function permissionMatrix(data) {",
+  "      const info=data.permissions, roles=info.roles;",
+  "      const box=el('details','card more',undefined,page);box.style.marginTop='0';",
+  "      node('summary','系統角色權限設定'+(info.custom?'（已自訂）':'（目前為預設值）'),box);",
+  "      box.open=permissionOpen;box.addEventListener('toggle',()=>{permissionOpen=box.open;});",
+  "      el('p','muted small','先選擇要調整的系統角色，勾選可使用的功能後儲存。儲存後，該角色的所有員工自動套用：畫面選單、LINE 選單卡片與後台操作都會跟著改變。',box);",
+  "      // 1) 選擇系統角色",
+  "      const picker=el('div','filters',undefined,box);picker.style.margin='.7rem 0 .4rem';picker.setAttribute('role','group');picker.setAttribute('aria-label','選擇系統角色');",
+  "      const panel=node('div',undefined,box);",
+  "      let dirty=false;",
+  "      const same=(a,b)=>JSON.stringify([...a].sort())===JSON.stringify([...b].sort());",
+  "      function drawPicker() {",
+  "        picker.replaceChildren();",
+  "        for (const [role,label] of roles) {",
+  "          const count=data.people.filter(p=>p.active&&p.role===role).length;",
+  "          const chip=el('button','filter',label+'（'+count+' 人）',picker);chip.type='button';",
+  "          chip.setAttribute('aria-pressed',String(role===permissionRole));",
+  "          if (!same(info.current[role]||[],info.defaults[role]||[])) chip.title='已調整（與預設值不同）';",
+  "          chip.addEventListener('click',()=>{",
+  "            if (role===permissionRole) return;",
+  "            if (dirty&&!confirm('「'+roles.find(([key])=>key===permissionRole)[1]+'」的變更尚未儲存，要放棄嗎？')) return;",
+  "            permissionRole=role;drawPicker();drawPanel();",
+  "          });",
+  "        }",
+  "      }",
+  "      // 2) 這個角色可使用的功能",
+  "      function drawPanel() {",
+  "        dirty=false;",
+  "        panel.replaceChildren();",
+  "        const role=permissionRole, label=roles.find(([key])=>key===role)[1];",
+  "        const current=info.current[role]||[], defaults=info.defaults[role]||[];",
+  "        const head=el('div','card-head',undefined,panel);",
+  "        node('h3','「'+label+'」可使用的功能',head).style.margin='.3rem 0';",
+  "        badge(head,same(current,defaults)?'預設值':'已調整',same(current,defaults)?'gray':'violet');",
+  "        const form=el('form','perm-list',undefined,panel);",
+  "        const fixed=(text,note,checked)=>{",
+  "          const row=el('label','perm-item fixed',undefined,form);",
+  "          const c=node('input',undefined,row);c.type='checkbox';c.disabled=true;c.checked=checked;",
+  "          const t=node('span',undefined,row);node('b',text,t);el('span','muted small',note,t);",
+  "        };",
+  "        fixed('我的服務、我的工單、待閱公文','固定開放給所有人（公文依職務傳閱）',true);",
+  "        let group='';",
+  "        for (const [key,name,section,note] of info.features) {",
+  "          if (section!==group) {group=section;el('div','perm-group',section,form);}",
+  "          const row=el('label','perm-item',undefined,form);",
+  "          const c=node('input',undefined,row);c.type='checkbox';c.name='feature';c.value=key;c.checked=current.includes(key);",
+  "          c.addEventListener('change',()=>{dirty=true;});",
+  "          const t=node('span',undefined,row);node('b',name,t);",
+  "          const extra=[note,info.executive.includes(key)?'有「老闆摘要權限」的人也可使用':''].filter(Boolean).join('；');",
+  "          if (extra) el('span','muted small',extra,t);",
+  "        }",
+  "        fixed('員工與權限管理','固定只限管理員',role==='admin');",
+  "        const actions=el('div','actions',undefined,form);",
+  "        submit(form,'儲存「'+label+'」的權限',async()=>{",
+  "          const features=[...form.querySelectorAll('input[name=\"feature\"]:checked')].map(c=>c.value);",
+  "          const result=await rpc('admin',{kind:'permissions',role,features,operation:uuid()});",
+  "          dirty=false;await load(data.view,data.auditPeriod,true);report(result.message);",
+  "        },actions);",
+  "        button(actions,'還原「'+label+'」預設值',async()=>{",
+  "          if (!confirm('把「'+label+'」的權限還原成預設值？')) return;",
+  "          const result=await rpc('admin',{kind:'permissions',role,reset:true,operation:uuid()});",
+  "          dirty=false;await load(data.view,data.auditPeriod,true);report(result.message);",
+  "        },'ghost');",
+  "      }",
+  "      drawPicker();drawPanel();",
+  "    }",
   "    const COMPANIES=[['SM','SM 森川管理顧問'],['SD','SD 森川數位'],['SH','SH 森川人力']];",
   "    function admin(data) {",
   "      const name=id=>data.people.find(p=>p.id===id)?.name||id;",
@@ -3038,6 +3202,8 @@ const DEPLOYMENT_HTML = [
   "        if (result.code) {await load(data.view,data.auditPeriod);report('一次性綁定碼：'+result.code+'（24 小時內有效）\\n員工在官方帳號聊天室直接輸入這組碼，即可完成綁定。');return;}",
   "        await load(data.view,data.auditPeriod);report(result.message);",
   "      },actions);",
+  "",
+  "      permissionMatrix(data);",
   "",
   "      const audit=el('section','card',undefined,page);",
   "      const auditHead=el('div','card-head',undefined,audit);auditHead.style.flexWrap='wrap';node('h2','最近的帳號操作紀錄',auditHead);",
