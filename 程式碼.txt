@@ -703,6 +703,7 @@ function card_(db, e) {
       ({type:'button',style:'secondary',height:'sm',action:{type:'uri',label:VIEWS[view],uri:viewURL_(view)}}))}}};
 }
 function queueCard_(db, e, operation) {
+  forgetCard_(e.line_user_id);  // 角色或權限異動：聊天室的選單快取要重建
   if (e.line_user_id && active_(e)) queue_(db,e,'role_card',operation,null);
 }
 // 部門選單：[部門代碼, 部門名稱]（員工與權限管理的下拉選單，依這個順序顯示）
@@ -718,6 +719,7 @@ function offboard_(db, actor, employee, operation, now) {
   });
   const code = db.rows('BindingCodes').find(row=>row.employee_id===employee.employee_id);
   if (code) {db.change('BindingCodes',code,{digest:'',used_at:now});retireCodeAudit_(db,employee.employee_id,'revoked');}
+  forgetCard_(employee.line_user_id);
   db.change('Employees',employee,{line_user_id:'',line_bound_at:'',updated_at:now});
 }
 // 新增或編輯員工基本資料（含系統角色與在職／離職）
@@ -811,6 +813,7 @@ function admin_(db, actor, input) {
     } else {
       const code = db.rows('BindingCodes').find(row=>row.employee_id===employee.employee_id);
       if (code) {db.change('BindingCodes',code,{digest:'',used_at:now});retireCodeAudit_(db,employee.employee_id,'revoked');}
+      forgetCard_(employee.line_user_id);
       db.change('Employees',employee,{line_user_id:'',line_bound_at:'',updated_at:now});
     }
   } else if (input.kind === 'role') {
@@ -1736,8 +1739,12 @@ const BIND_PROMPT = '請輸入管理部提供的 5 碼綁定碼（英文字母�
 function doPost(e) {
   const done = () => ContentService.createTextOutput('OK');
   const key = optional_('WEBHOOK_KEY');
-  if (!key || !same_(String(e?.parameter?.hook || ''), key)) return done();
+  if (!key || !same_(String(e?.parameter?.hook || ''), key)) {
+    console.warn(key ? 'Webhook 密鑰不符，已忽略（請核對 LINE Developers 的 Webhook URL）' : '尚未設定 WEBHOOK_KEY，已忽略 Webhook');
+    return done();
+  }
   const body = safeJSON_(e?.postData?.contents, {});
+  console.log('Webhook 收到 ' + (body.events?.length || 0) + ' 個事件');
   for (const event of Array.isArray(body.events) ? body.events.slice(0, 20) : []) {
     try { lineEvent_(event); } catch (err) { console.error('Webhook 事件處理失敗：' + err.message); }
   }
@@ -1745,28 +1752,65 @@ function doPost(e) {
 }
 function lineEvent_(event) {
   const line = event?.source?.type === 'user' ? event.source.userId : '';
-  if (!lineId_(line) || !event.replyToken || (event.mode && event.mode !== 'active')) return;
+  const label = '事件 ' + event?.type + (event?.message ? '/' + event.message.type : '') + (event?.deliveryContext?.isRedelivery ? '（重送）' : '');
+  if (!lineId_(line) || !event.replyToken || (event.mode && event.mode !== 'active')) {
+    console.log(label + '：略過（非個人聊天、沒有 replyToken 或 mode=' + event?.mode + '）');
+    return;
+  }
   const isText = event.type === 'message' && event.message?.type === 'text';
-  if (event.type !== 'follow' && !isText) return;
+  if (event.type !== 'follow' && !isText) { console.log(label + '：略過（只處理文字訊息與加好友）'); return; }
   // LINE 可能重送同一個事件：用 webhookEventId 去重（6 小時）
   if (event.webhookEventId) {
     const cache = CacheService.getScriptCache(), seen = 'hook:' + text_(event.webhookEventId, 64);
-    if (cache.get(seen)) return;
+    if (cache.get(seen)) { console.log(label + '：略過（重複事件）'); return; }
     cache.put(seen, '1', 21600);
   }
-  const messages = locked_(() => chatReply_(line, isText ? event.message.text : ''));
+  const started = Date.now();
+  // 已綁定的人：選單卡片快取 5 分鐘，命中時不必讀試算表，直接回覆
+  const cached = CacheService.getScriptCache().get('card:' + line);
+  if (cached) {
+    console.log(label + '：回覆選單卡片（快取）');
+    lineReply_(event.replyToken, JSON.parse(cached));
+    return;
+  }
+  lineLoading_(line);  // 先在聊天室顯示「輸入中…」，讓使用者知道系統正在處理
+  const messages = chatReply_(line, isText ? event.message.text : '');
+  console.log(label + '：回覆 ' + messages.map(m => m.type === 'text' ? '文字「' + m.text.slice(0, 20) + '」' : '選單卡片').join('＋') +
+    '（處理 ' + (Date.now() - started) + ' ms）');
   if (messages.length) lineReply_(event.replyToken, messages);
 }
+// 聊天室「輸入中…」動畫（最多 5 秒，回覆送出後自動消失）。失敗不影響回覆
+function lineLoading_(line) {
+  const token = optional_('LINE_ACCESS_TOKEN');
+  if (!token) return;
+  try {
+    UrlFetchApp.fetch('https://api.line.me/v2/bot/chat/loading/start', {method:'post', contentType:'application/json',
+      muteHttpExceptions:true, headers:{Authorization:'Bearer ' + token}, payload:json_({chatId:line, loadingSeconds:5})});
+  } catch (_) { /* 忽略 */ }
+}
+// 員工綁定、角色或權限異動時清掉選單快取，下次傳訊息就會拿到最新選單
+function forgetCard_(line) {
+  if (line) CacheService.getScriptCache().remove('card:' + line);
+}
 // 決定要回覆什麼：已綁定 → 服務選單；未綁定且像綁定碼 → 嘗試綁定；其他 → 提示輸入綁定碼
+// 只讀的回覆不取系統鎖（不必等排程或別人的操作）；只有真的要綁定時才取鎖
 function chatReply_(line, text) {
   const db = db_(), employee = byLine_(db, line);
-  if (employee) return active_(employee) ? [card_(db, employee)] : [{type:'text', text:'帳號已停用，請洽管理部。'}];
+  if (employee) {
+    if (!active_(employee)) return [{type:'text', text:'帳號已停用，請洽管理部。'}];
+    const card = [card_(db, employee)];
+    CacheService.getScriptCache().put('card:' + line, json_(card), 300);
+    return card;
+  }
   const code = bindingCode_(text);
   if (!/^[A-Z0-9]{5}$|^[A-Z0-9]{12}$/.test(code)) return [{type:'text', text:BIND_PROMPT}];
   if (optional_('ENABLE_WRITES') !== 'true') return [{type:'text', text:'系統正在切換，請稍後再試。'}];
   try {
-    const bound = bindByCode_(db, line, code, false);
-    return [{type:'text', text:bound.name + ' 您好，LINE 綁定完成！以後點選單就能使用內勤服務。'}, card_(db, bound)];
+    return locked_(() => {
+      const fresh = db_();
+      const bound = bindByCode_(fresh, line, code, false);
+      return [{type:'text', text:bound.name + ' 您好，LINE 綁定完成！以後點選單就能使用內勤服務。'}, card_(fresh, bound)];
+    });
   } catch (err) {
     return [{type:'text', text:err.message}];
   }
@@ -1778,9 +1822,11 @@ function lineReply_(replyToken, messages) {
   try {
     const response = UrlFetchApp.fetch('https://api.line.me/v2/bot/message/reply', {method:'post', contentType:'application/json',
       muteHttpExceptions:true, headers:{Authorization:'Bearer ' + token}, payload:json_({replyToken, messages:messages.slice(0, 5)})});
-    if (response.getResponseCode() !== 200) console.error('LINE 回覆失敗（HTTP ' + response.getResponseCode() + '）');
-  } catch (_) {
-    console.error('LINE 回覆連線失敗');
+    const status = response.getResponseCode();
+    if (status === 200) console.log('LINE 回覆成功');
+    else console.error('LINE 回覆失敗（HTTP ' + status + '）：' + response.getContentText().slice(0, 300));
+  } catch (err) {
+    console.error('LINE 回覆連線失敗：' + err.message);
   }
 }
 // 在執行紀錄印出要填進 LINE Developers「Webhook URL」的網址（含密鑰，不要外流）
